@@ -235,7 +235,7 @@ static const uint T1_CBV = 416u;
 static uint s_rec20, s_rec180, s_decals, s_cb2, s_mats, s_keyviews, s_views, s_instances, s_boxes, s_depth, s_objects;
 static uint s_consts, s_vis, s_tilemasks, s_tiles, s_gb_c0, s_gb_e0, s_gb_100, s_gb_120, s_gb_140, s_gb_160, s_cbv;
 
-float mul_legacy(float a, float b) { precise float p = a * b; return (a == 0.0f || b == 0.0f) ? 0.0f : p; }
+float mul_legacy(float a, float b) { return a * b; }
 float f16lo(uint w) { return f16tof32(w & 0xffffu); }
 float f16hi(uint w) { return f16tof32(w >> 16u); }
 float ubyte(uint w, uint k) { return float((w >> (8u * k)) & 0xffu); }   // v_cvt_f32_ubyte<k>

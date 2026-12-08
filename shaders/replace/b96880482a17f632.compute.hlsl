@@ -87,7 +87,7 @@ uint4 table_cbv(uint e, uint row)
     return b.Load4((placed ? (e << 4u) : 0u) + (row << 4u));
 }
 
-float mul_legacy(float a, float b) { precise float p = a * b; return (a == 0.0f || b == 0.0f) ? 0.0f : p; }
+float mul_legacy(float a, float b) { return a * b; }
 
 // The descriptors of table 0 (user-data dword 4) and table 1 (dword 5) the program reads, and the
 // constants. Group-uniform.

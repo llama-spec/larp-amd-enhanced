@@ -165,7 +165,7 @@ uint2 table_cbv2(uint e, uint row)
     return b.Load2(min((placed ? (e << 4u) : 0u) + (row << 4u), MAX_BYTE));
 }
 
-float mul_legacy(float a, float b) { precise float p = a * b; return (a == 0.0f || b == 0.0f) ? 0.0f : p; }
+float mul_legacy(float a, float b) { return a * b; }
 
 // The three vertex indices of triangle `tri` of the object whose index descriptor is `w0`.
 uint3 triangle_indices(uint w0, uint tri)

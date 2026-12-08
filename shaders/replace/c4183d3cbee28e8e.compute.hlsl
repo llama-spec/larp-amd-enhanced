@@ -150,7 +150,7 @@ uint4 table_cbv(uint e, uint row)
 // A dword of a buffer view the console reads with s_buffer_load (a raw view here).
 float cb_float(uint slot, uint off) { return asfloat(srv(slot).Load(at(slot, off))); }
 
-float mul_legacy(float a, float b) { precise float p = a * b; return (a == 0.0f || b == 0.0f) ? 0.0f : p; }
+float mul_legacy(float a, float b) { return a * b; }
 float f16lo(uint w) { return f16tof32(w & 0xffffu); }
 float f16hi(uint w) { return f16tof32(w >> 16u); }
 float ubyte(uint w, uint k) { return float((w >> (8u * k)) & 0xffu); }   // v_cvt_f32_ubyte<k>

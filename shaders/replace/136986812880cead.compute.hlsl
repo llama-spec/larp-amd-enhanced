@@ -148,7 +148,7 @@ float3 cbv_f3(Cbv c, uint off) { ByteAddressBuffer r = ResourceDescriptorHeap[c.
 float4 cbv_f4(Cbv c, uint off) { ByteAddressBuffer r = ResourceDescriptorHeap[c.slot]; return asfloat(r.Load4(min(c.base + off, MAX_BYTE))); }
 
 // The translation's float forms (the exact forms).
-float mul_legacy(float a, float b) { precise float p = a * b; return (a == 0.0f || b == 0.0f) ? 0.0f : p; }
+float mul_legacy(float a, float b) { return a * b; }
 float mad_legacy(float a, float b, float c) { precise float r = mul_legacy(a, b) + c; return r; }
 float fmin_t(float a, float b) { uint o = asuint(a) | asuint(b); return ((o & 0x7fffffffu) == 0u) ? asfloat(o) : min(a, b); }
 float fmax_t(float a, float b) { uint o = asuint(a) | asuint(b); return ((o & 0x7fffffffu) == 0u) ? asfloat(asuint(a) & asuint(b)) : max(a, b); }

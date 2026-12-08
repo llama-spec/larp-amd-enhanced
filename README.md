@@ -21,8 +21,9 @@ A high-performance **Xbox Series X|S → Windows 11 x64 compatibility and transl
   - **`O(N log N)` Copy-Range Trimming**: Replaced `O(N²)` `Vec::insert` interval tracking in `trim_overlapping_indices` with a `BTreeMap<u64, u64>`.
   - **AMD `amdxc64` Stability Fixes**: Automatic exclusion of known problematic compiler triggers on RX 9000 series and clean `size_view_handle` handling.
   - **Profiler & Telemetry Additions**: Separate `layer: upscaler (FSR)` / `layer: upscaler (DLSS)` GPU timing zones (`LARP_CARD_TIMES=1`) and opt-in CPU submission stage profiling (`LARP_SUBMIT_PROFILE=1`).
-- **1:1 HLSL Shader Replacements (`shaders/replace/`)**
+- **1:1 HLSL Shader Replacements (`shaders/replace/`, `apps/larp/build.rs`)**
   - Exact, bit-accurate HLSL reconstructions of hot translated console shaders (depth-of-field CoC/bicubic upsample, 64×64 tile auto-exposure histogram, and alpha-tested foliage G-buffer shading with early cutout discard) compiled cleanly through `dxc.exe` with zero visual changes.
+  - Compiles all 89 replacement shaders with `-Dprecise=` by default (override at build time with `LARP_REPLACE_PRECISE=1`) and replaces software `mul_legacy`/ALU wrappers with native 1-op HLSL, allowing `dxc` and `amdxc64` to contract FMAs and reduce register pressure.
 
 ---
 
@@ -106,6 +107,63 @@ Xbox Series X|S Binary (.exe + title DLLs)
 2. **OS & GDK High-Level Emulation (`crates/larp-hle`)**: Implements console memory management, synchronization primitives, DirectStorage decompression/caching, audio decoding/DSP reverb, and native Windows input (Raw Input mouse/keyboard + DualSense/DualShock 4 HID).
 3. **D3D12X → PC D3D12 Translation (`crates/larp-gpu`)**: Reconstructs host resources, placed heaps, descriptor tables, resource-state barriers, and ray-tracing acceleration structures (`TLAS`/`BLAS`). Schedules uploads onto a dedicated copy queue, tracks cross-queue fences, supports 1:1 HLSL shader replacements (`shaders/replace/`), and hooks native FSR 4 / DLSS upscalers.
 4. **Shader Translator & Optimizer (`crates/larp-shader`)**: Lifts console shader binaries into an internal IR, lowers instructions to native DXIL operations, runs multi-pass SSA optimizations (`DEAD`, `FOLD`, `REUSE`, `FACTS`, `LOADS`, `FIXED`, `FIRST`, `LICM`), and emits validated DXIL bitcode cached on disk for fast subsequent boots.
+
+---
+
+## 5. Recommended Launch Commands & What Each Option Does
+
+### Best Performance Launch (Windows PowerShell)
+Replace `<larp-dir>` with your `larp` runtime folder and `<title-dir>\title.exe` with your Xbox Series X|S executable:
+
+```powershell
+$env:LARP_FRAME_RATE="60"
+$env:LARP_FSR_PATH="<larp-dir>\bin\fsr"
+$env:LARP_DLSS_PATH="<larp-dir>\bin\dlss"
+$env:LARP_PIPELINE_HOLD="all"
+$env:LARP_PIPELINE_WAIT_MS="8"
+$env:LARP_CACHE_DIR="<larp-dir>\cache"
+$env:LARP_DATA_DIR="<larp-dir>\data"
+$env:LARP_SHADER_REPLACE="<larp-dir>\bin\shader-replace"
+& "<larp-dir>\bin\larp.exe" run --execute "<title-dir>\title.exe"
+```
+
+*(If running directly from a source build, point `LARP_SHADER_REPLACE` to `target\shader-replace` and run `target\release\larp.exe`.)*
+
+### Optional: Save a Log File
+Append `2>&1 | Tee-Object -FilePath "play.log"` to the final command to record console output while playing:
+
+```powershell
+& "<larp-dir>\bin\larp.exe" run --execute "<title-dir>\title.exe" 2>&1 | Tee-Object -FilePath "play.log"
+```
+
+### What Each Command & Variable Does
+
+| Command / Variable | Value | What It Does |
+|---|---|---|
+| `larp.exe run` | Subcommand | Loads the console PE image and title DLLs, binds HLE/host imports, and prepares the D3D12 runtime. |
+| `--execute` | Flag | Actually starts execution after binding (omitting `--execute` performs a dry-run loader/import check). |
+| `LARP_FRAME_RATE` | `"60"` | Sets the target frame-rate cap (`60` = 60 FPS target). |
+| `LARP_FSR_PATH` | `<larp-dir>\bin\fsr` | Points the layer to the AMD FidelityFX / FSR 4 upscaler DLL folder. |
+| `LARP_DLSS_PATH` | `<larp-dir>\bin\dlss` | Points the layer to the NVIDIA DLSS upscaler DLL folder (for RTX GPUs). |
+| `LARP_PIPELINE_HOLD` | `"all"` | Compiles cached/initial D3D12 pipelines up front before releasing input so startup traversal is stutter-free. |
+| `LARP_PIPELINE_WAIT_MS` | `"8"` | Caps per-frame runtime pipeline compilation stalls to `8 ms` when new shaders are encountered. |
+| `LARP_CACHE_DIR` | `<larp-dir>\cache` | Persistent disk cache for translated DXIL shaders and DirectStorage data (cuts warm boots to ~7 seconds). |
+| `LARP_DATA_DIR` | `<larp-dir>\data` | Directory where virtual console storage and user save data are kept. |
+| `LARP_SHADER_REPLACE` | `<larp-dir>\bin\shader-replace` | Directory of compiled 1:1 HLSL replacement `.dxil` shaders loaded in place of slow translated paths. |
+
+### Built-In Tuning Defaults & Diagnostic Flags
+
+These optimizations are **already enabled by default** in `larp-amd-enhanced` (no need to set them unless troubleshooting or benchmarking):
+
+| Variable | Default | Purpose / Override |
+|---|---|---|
+| `LARP_SUBRENDER_WORKERS` | `8` | Parallel command-list recording worker threads (`8` is recommended on modern high-core CPUs; `5` matches native console count). |
+| `LARP_SHADER_OPT` | `ALL` (`255`) | Bitmask of SSA shader passes (`DEAD`, `FOLD`, `REUSE`, `FACTS`, `LOADS`, `FIXED`, `FIRST`, `LICM=128`). Set `127` to disable `LICM` only. |
+| `LARP_FAST_F16` / `LARP_FAST_ALU` / `LARP_FAST_FP` / `LARP_HOIST_DESCRIPTORS` | `1` (ON) | Hardware FP16 conversion, native 1-op ALU lowering, LLVM fast-math flags, and dominator-based descriptor hoisting. Set `0` to A/B test individually. |
+| `LARP_LATE_MOST` | `512` | Max in-flight late-submission queue depth to prevent submission stalls during draw-call spikes. |
+| `LARP_CARD_TIMES` | `0` (OFF) | Set `"1"` to log per-pass GPU timestamps (`~0.5 ms` profiling overhead — disable for normal play). |
+| `LARP_SUBMIT_PROFILE` | `0` (OFF) | Set `"1"` to log per-stage CPU submission timings. |
+| `LARP_REPLACE_PRECISE` | `0` (OFF) | Build-time flag (`cargo build`): set `"1"` to compile `shaders/replace/*.hlsl` with strict `precise` qualifiers instead of `-Dprecise=`. |
 
 ---
 
