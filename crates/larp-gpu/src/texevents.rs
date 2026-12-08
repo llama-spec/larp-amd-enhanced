@@ -956,27 +956,49 @@ fn read_late(late: &Late, by_drain: bool) {
     }
 }
 
-/// Hands `late` to the texture thread, started at the first one. Without
-/// the thread the drain reads it.
+/// Hands `late` to the background texture worker pool, started at the first
+/// one (`LARP_TEXTURE_WORKERS`, default 4, clamped 1..=8). Workers run on
+/// unrestricted cores so detiling and D3D12 texture creation during fast
+/// streaming do not stall the submit thread or compete with the V-Cache CCD.
 fn send_late(late: &Arc<Late>) {
-    static THREAD: OnceLock<Option<Mutex<std::sync::mpsc::Sender<Arc<Late>>>>> = OnceLock::new();
-    let thread = THREAD.get_or_init(|| {
+    static POOL: OnceLock<Option<Mutex<std::sync::mpsc::Sender<Arc<Late>>>>> = OnceLock::new();
+    let pool = POOL.get_or_init(|| {
+        let count: usize = std::env::var("LARP_TEXTURE_WORKERS")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(4)
+            .clamp(1, 8);
         let (send, receive) = std::sync::mpsc::channel::<Arc<Late>>();
-        let work = move || {
-            crate::host::frame_thread();
-            for late in receive {
-                read_late(&late, false);
-            }
-        };
-        match std::thread::Builder::new().name("larp-textures".into()).spawn(work) {
-            Ok(_) => Some(Mutex::new(send)),
-            Err(e) => {
-                tracing::warn!("texture events: no texture thread, the drains read the textures' bytes: {e}");
-                None
+        let rx = Arc::new(Mutex::new(receive));
+        let mut spawned = 0usize;
+        for idx in 0..count {
+            let rx = rx.clone();
+            let work = move || loop {
+                let next = {
+                    let guard = rx.lock().unwrap_or_else(|e| e.into_inner());
+                    guard.recv()
+                };
+                match next {
+                    Ok(late) => read_late(&late, false),
+                    Err(_) => break,
+                }
+            };
+            match std::thread::Builder::new().name(format!("larp-textures-{idx}")).spawn(work) {
+                Ok(_) => spawned += 1,
+                Err(e) => {
+                    tracing::warn!("texture events: failed to spawn texture worker {idx}: {e}");
+                }
             }
         }
+        if spawned > 0 {
+            tracing::info!(workers = spawned, "texture events: background detile pool started (LARP_TEXTURE_WORKERS)");
+            Some(Mutex::new(send))
+        } else {
+            tracing::warn!("texture events: no texture workers started, the drains read the textures' bytes");
+            None
+        }
     });
-    if let Some(send) = thread {
+    if let Some(send) = pool {
         let _ = send.lock().unwrap_or_else(|e| e.into_inner()).send(late.clone());
     }
 }

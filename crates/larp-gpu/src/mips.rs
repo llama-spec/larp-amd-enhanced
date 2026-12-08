@@ -1081,6 +1081,7 @@ pub fn landed(into: Destination, ok: bool) {
         }
         Work::Change { id, shape, hosted, new, cpu, image, origin } => {
             let image = shifted_image(image);
+            let _ = hosted.texture(crate::texevents::Maker::Thread);
             let d = detile(&shape, &hosted, new, b.offset, bytes, cpu, image.as_ref(), DETILED_BYTES, kept_check());
             (id, d, shape, new, origin)
         }
@@ -1930,6 +1931,7 @@ pub fn hand_out_loaded(l: &Loaded) -> u64 {
             // by the storage read before the place.
             let bytes = unsafe { std::slice::from_raw_parts(l.memory as *const u8, l.size as usize) };
             let mips = shape.layout().desc.mips;
+            let _ = hosted.texture(crate::texevents::Maker::Thread);
             let d = detile(shape, hosted, (0, mips), 0, bytes, false, None, LOADED_BYTES, false);
             let layout = shape.layout();
             let slices = if layout.desc.dimension == larp_formats::texture::Dimension::Tex3d { 1 } else { layout.slices };

@@ -22,6 +22,42 @@ const PLACE_COUNT: usize = 26;
 static PLACE_US: [AtomicU64; PLACE_COUNT] = [const { AtomicU64::new(0) }; PLACE_COUNT];
 static PLACE_CALLS: [AtomicU64; PLACE_COUNT] = [const { AtomicU64::new(0) }; PLACE_COUNT];
 
+const SUB_COUNT: usize = 10;
+static SUB_US: [AtomicU64; SUB_COUNT] = [const { AtomicU64::new(0) }; SUB_COUNT];
+static SUB_CALLS: [AtomicU64; SUB_COUNT] = [const { AtomicU64::new(0) }; SUB_COUNT];
+const SUB_NAMES: [&str; SUB_COUNT] = [
+    "mips_send", "tex_drain", "tex_mirror", "copy_send", "sparse_send", "readback_up",
+    "copy_trim", "copy_open", "copy_rec", "copy_exec",
+];
+
+pub(crate) const SUB_MIPS_SEND: usize = 0;
+pub(crate) const SUB_TEX_DRAIN: usize = 1;
+pub(crate) const SUB_TEX_MIRROR: usize = 2;
+pub(crate) const SUB_COPY_SEND: usize = 3;
+pub(crate) const SUB_SPARSE_SEND: usize = 4;
+pub(crate) const SUB_READBACK_UP: usize = 5;
+pub(crate) const SUB_COPY_TRIM: usize = 6;
+pub(crate) const SUB_COPY_OPEN: usize = 7;
+pub(crate) const SUB_COPY_REC: usize = 8;
+pub(crate) const SUB_COPY_EXEC: usize = 9;
+
+pub(crate) struct SubGuard(Option<(usize, Instant)>);
+
+#[inline]
+pub(crate) fn sub(idx: usize) -> SubGuard {
+    SubGuard(profile_on().then(|| (idx, Instant::now())))
+}
+
+impl Drop for SubGuard {
+    #[inline]
+    fn drop(&mut self) {
+        if let Some((idx, started)) = self.0.take() {
+            SUB_US[idx].fetch_add(started.elapsed().as_micros() as u64, Ordering::Relaxed);
+            SUB_CALLS[idx].fetch_add(1, Ordering::Relaxed);
+        }
+    }
+}
+
 #[inline]
 fn profile_on() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
@@ -67,7 +103,24 @@ pub(crate) fn report(frames: f64) {
     }
     parts.sort_by(|a, b| b.0.total_cmp(&a.0));
     let summary: Vec<String> = parts.into_iter().map(|(_, s)| s).collect();
-    tracing::info!("submit profile (LARP_SUBMIT_PROFILE): {}", summary.join("; "));
+    let mut sub_parts: Vec<(f64, String)> = Vec::new();
+    for i in 0..SUB_COUNT {
+        let us = SUB_US[i].swap(0, Ordering::Relaxed);
+        let calls = SUB_CALLS[i].swap(0, Ordering::Relaxed);
+        if us > 0 {
+            let ms = us as f64 / 1000.0 / frames;
+            if ms >= 0.01 {
+                sub_parts.push((ms, format!("{} {:.2}ms ({:.1})", SUB_NAMES[i], ms, calls as f64 / frames)));
+            }
+        }
+    }
+    sub_parts.sort_by(|a, b| b.0.total_cmp(&a.0));
+    let sub_summary: Vec<String> = sub_parts.into_iter().map(|(_, s)| s).collect();
+    if sub_summary.is_empty() {
+        tracing::info!("submit profile (LARP_SUBMIT_PROFILE): {}", summary.join("; "));
+    } else {
+        tracing::info!("submit profile (LARP_SUBMIT_PROFILE): {} || sub: {}", summary.join("; "), sub_summary.join("; "));
+    }
 }
 
 /// A place or stage that has a zone.

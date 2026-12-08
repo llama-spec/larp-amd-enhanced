@@ -18,12 +18,13 @@ A high-performance **Xbox Series X|S → Windows 11 x64 compatibility and transl
 - **RDNA 4 & GPU Submission Pipeline (`crates/larp-gpu`)**
   - **RDNA 4 BVH Fence Default (`bvh_fences=false`)**: Removes redundant per-build ray-tracing structure fences on RDNA 4, cutting BVH build time from `1.1–1.4 ms` down to `0.30–0.53 ms`.
   - **Higher In-Flight Late-Submit Headroom (`LARP_LATE_MOST=512`)**: Eliminates multi-millisecond submission stalls during heavy draw-call spikes.
-  - **`O(N log N)` Copy-Range Trimming**: Replaced `O(N²)` `Vec::insert` interval tracking in `trim_overlapping_indices` with a `BTreeMap<u64, u64>`.
+  - **Single-Sort Connected-Component Copy Trimming & Direct Emission (`host.rs`)**: Replaced leaking per-buffer `BTreeMap` tracking and redundant sorts in `copy_send_refs` with a single-sort connected-component overlap trimmer and zero-allocation `CopyBufferRegion` emission — cutting `copy_trim` by **8×** (`3.94 ms` → `0.45–0.51 ms`) and `copy_send` by **3.3×** (`5.12 ms` → `1.36–1.58 ms`) at 11k+ draws.
+  - **Parallel Background Texture Streaming (`texevents.rs`, `mips.rs`)**: Upgraded `larp-textures` from 1 CCD-pinned thread to a 4-worker pool (`LARP_TEXTURE_WORKERS`, default `4`) on unrestricted cores, and moved mip-handle D3D12 resource creation onto background streaming threads — cutting heavy-streaming `texture_send` in half (`4.39 ms` → `0.4–1.6 ms`) and reducing total heavy-scene CPU submit `prep` by **3.3×** (`11.78 ms` → `3.62 ms`).
   - **AMD `amdxc64` Stability Fixes**: Automatic exclusion of known problematic compiler triggers on RX 9000 series and clean `size_view_handle` handling.
-  - **Profiler & Telemetry Additions**: Separate `layer: upscaler (FSR)` / `layer: upscaler (DLSS)` GPU timing zones (`LARP_CARD_TIMES=1`) and opt-in CPU submission stage profiling (`LARP_SUBMIT_PROFILE=1`).
+  - **Profiler & Telemetry Additions**: Separate `layer: upscaler (FSR)` / `layer: upscaler (DLSS)` GPU timing zones (`LARP_CARD_TIMES=1`) and opt-in per-stage + sub-stage CPU submission profiling (`LARP_SUBMIT_PROFILE=1`).
 - **1:1 HLSL Shader Replacements (`shaders/replace/`, `apps/larp/build.rs`)**
   - Exact, bit-accurate HLSL reconstructions of hot translated console shaders (depth-of-field CoC/bicubic upsample, 64×64 tile auto-exposure histogram, and alpha-tested foliage G-buffer shading with early cutout discard) compiled cleanly through `dxc.exe` with zero visual changes.
-  - Compiles all 89 replacement shaders with `-Dprecise=` by default (override at build time with `LARP_REPLACE_PRECISE=1`) and replaces software `mul_legacy`/ALU wrappers with native 1-op HLSL, allowing `dxc` and `amdxc64` to contract FMAs and reduce register pressure.
+  - Compiles all 89 replacement shaders with `-Dprecise=` by default (override at build time with `LARP_REPLACE_PRECISE=1`), strips 5,829 SPIRV-Cross inlined `mul_legacy`/`-0` tie-breaker guards across 68 replacement shaders, and replaces software `mul_legacy`/ALU wrappers with native 1-op HLSL so `dxc` and `amdxc64` contract FMAs and cut register pressure.
 
 ---
 
@@ -63,15 +64,17 @@ All measurements below were captured on the **RX 9070 XT + Ryzen 9 9950X3D** tes
 | **Pipeline Wait Budget** | `LARP_PIPELINE_HOLD=all`, `LARP_PIPELINE_WAIT_MS=8` |
 
 ### Measured Results (RX 9070 XT)
-| Build / Stage | Typical Scene (3.5k–5.5k draws) | Dense Scene (7k–10k+ draws) | Stability / Visuals |
-|---|---:|---:|---|
-| **Baseline (Stock `4.5`)** | `33–35 FPS` (`26.6 ms` GPU) | `~28–31 FPS` | Baseline reference |
-| **Enhanced (`v20b`, current)** | **`49–54 FPS`** (`18.5–20.5 ms`, peaks **`58.7 FPS / 17.0 ms`**) | **`41–49 FPS`** (`20.5–25.5 ms`) | **0 crashes, 0 dropped draws, 1:1 visuals** |
+| Build / Stage | Typical Scene (3.5k–6.5k draws) | Dense Scene (8k–11k+ draws) | CPU `prep` (11k draws) | Stability / Visuals |
+|---|---:|---:|---:|---|
+| **Baseline (Stock `4.5`)** | `33–35 FPS` (`26.6 ms` GPU) | `~28–31 FPS` | — | Baseline reference |
+| **Enhanced (`v26`, current)** | **`50–56 FPS`** (`16.0–20.2 ms`, peaks **`57–60 FPS`**) | **`41–47 FPS`** (peaks **`51.7 FPS`** at 8.3k draws) | **`3.62 ms`** (down from `11.78 ms`) | **0 crashes, 0 dropped draws, 1:1 visuals** |
 
-### Per-Pass Highlights (Measured via `LARP_CARD_TIMES=1`)
+### Per-Pass Highlights (Measured via `LARP_CARD_TIMES=1` & `LARP_SUBMIT_PROFILE=1`)
 - **BVH Builds (`layer: ray-tracing structure builds`)**: `1.1–1.4 ms` → **`0.30–0.53 ms`**
 - **Foliage G-buffer Pixel Shader (`43fc2af1f70920f1`)**: `0.402 ms` → **`0.081–0.084 ms`** (**5× faster**)
 - **Compute Passes (`39f0e9aeb156a61c`, `940c2635dc1312f4`, `87df99711607dd60`)**: **−50% to −75%** GPU time from `LICM` + native ALU/FP16 lowering.
+- **CPU Copy Trimming (`copy_trim`)**: `3.94 ms` → **`0.45–0.51 ms`** (**8× faster**), cutting `copy_send` from `5.12 ms` → **`1.36–1.58 ms`**.
+- **CPU Texture Streaming (`texture_send`)**: `4.39 ms` → **`0.4–1.6 ms`** via 4-worker `larp-textures` pool + background mip-handle D3D12 allocation.
 
 ---
 
@@ -158,6 +161,7 @@ These optimizations are **already enabled by default** in `larp-amd-enhanced` (n
 | Variable | Default | Purpose / Override |
 |---|---|---|
 | `LARP_SUBRENDER_WORKERS` | `8` | Parallel command-list recording worker threads (`8` is recommended on modern high-core CPUs; `5` matches native console count). |
+| `LARP_TEXTURE_WORKERS` | `4` | Background texture detiling & D3D12 creation worker pool size (`1..=8`), running on unrestricted cores off the V-Cache CCD. |
 | `LARP_SHADER_OPT` | `ALL` (`255`) | Bitmask of SSA shader passes (`DEAD`, `FOLD`, `REUSE`, `FACTS`, `LOADS`, `FIXED`, `FIRST`, `LICM=128`). Set `127` to disable `LICM` only. |
 | `LARP_FAST_F16` / `LARP_FAST_ALU` / `LARP_FAST_FP` / `LARP_HOIST_DESCRIPTORS` | `1` (ON) | Hardware FP16 conversion, native 1-op ALU lowering, LLVM fast-math flags, and dominator-based descriptor hoisting. Set `0` to A/B test individually. |
 | `LARP_LATE_MOST` | `512` | Max in-flight late-submission queue depth to prevent submission stalls during draw-call spikes. |

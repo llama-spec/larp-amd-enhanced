@@ -273,93 +273,150 @@ impl Spans {
     }
 }
 
-fn trim_overlapping_indices(n: usize, get: impl Fn(usize) -> (usize, u64, u64)) -> Vec<(usize, u64, u64)> {
+/// Single-sort connected-component overlap trimmer.
+/// Returns `(orig_idx, shift, len)` entries guaranteed disjoint and sorted by
+/// `(to, at + shift)`, with later copies winning over earlier copies.
+fn trim_overlapping_indices_into(
+    n: usize,
+    get: impl Fn(usize) -> (usize, u64, u64),
+    out: &mut Vec<(usize, u64, u64)>,
+) {
+    out.clear();
     if n == 0 {
-        return Vec::new();
+        return;
     }
     thread_local! {
-        static SCRATCH: std::cell::RefCell<(FastMap<usize, std::collections::BTreeMap<u64, u64>>, Vec<u64>)> =
-            std::cell::RefCell::new((FastMap::default(), Vec::new()));
+        static SCRATCH: std::cell::RefCell<(
+            Vec<(usize, u64, u64, usize)>,
+            std::collections::BTreeMap<u64, u64>,
+            Vec<u64>,
+        )> = const {
+            std::cell::RefCell::new((Vec::new(), std::collections::BTreeMap::new(), Vec::new()))
+        };
     }
     SCRATCH.with(|cell| {
-        let (covered, to_remove) = &mut *cell.borrow_mut();
-        for spans in covered.values_mut() {
-            spans.clear();
-        }
-        let mut out: Vec<(usize, u64, u64)> = Vec::with_capacity(n);
-        for i in (0..n).rev() {
+        let (items, spans, to_remove) = &mut *cell.borrow_mut();
+        items.clear();
+        items.reserve(n);
+        let mut already_sorted_disjoint = true;
+        let mut prev_to = 0usize;
+        let mut prev_end = 0u64;
+        for i in 0..n {
             let (to, at, len) = get(i);
             if len == 0 {
                 continue;
             }
             let end = at.saturating_add(len);
-            let spans = covered.entry(to).or_default();
-            let mut new_lo = at;
-            let mut new_hi = end;
-            let mut cursor = at;
-            to_remove.clear();
-
-            // Check interval starting at or before `at` that may overlap or touch `at`.
-            if let Some((&lo, &hi)) = spans.range(..=at).next_back() {
-                if hi >= at {
-                    new_lo = lo;
-                    new_hi = new_hi.max(hi);
-                    if hi > at {
-                        cursor = cursor.max(hi);
-                    }
-                    to_remove.push(lo);
-                }
+            if !items.is_empty() && (to < prev_to || (to == prev_to && at < prev_end)) {
+                already_sorted_disjoint = false;
             }
+            prev_to = to;
+            prev_end = end;
+            items.push((to, at, end, i));
+        }
+        if items.is_empty() {
+            return;
+        }
+        out.reserve(items.len());
+        if already_sorted_disjoint {
+            for &(_, at, end, i) in items.iter() {
+                out.push((i, 0, end - at));
+            }
+            return;
+        }
+        items.sort_unstable_by_key(|&(to, at, _, i)| (to, at, i));
 
-            // Walk all intervals starting in `(at, end]` (overlap or touch `end`).
-            if cursor < end {
-                for (&lo, &hi) in spans.range((std::ops::Bound::Excluded(at), std::ops::Bound::Included(end))) {
-                    let stop = lo.min(end);
-                    if stop > cursor {
-                        out.push((i, cursor - at, stop - cursor));
-                    }
-                    cursor = cursor.max(hi);
-                    new_hi = new_hi.max(hi);
-                    to_remove.push(lo);
+        // Walk connected components of overlapping intervals on the same destination buffer.
+        let mut c_start = 0usize;
+        while c_start < items.len() {
+            let buf = items[c_start].0;
+            let mut max_end = items[c_start].2;
+            let mut c_end = c_start + 1;
+            while c_end < items.len() && items[c_end].0 == buf && items[c_end].1 < max_end {
+                if items[c_end].2 > max_end {
+                    max_end = items[c_end].2;
                 }
-                if cursor < end {
-                    out.push((i, cursor - at, end - cursor));
+                c_end += 1;
+            }
+            let clen = c_end - c_start;
+            if clen == 1 {
+                let (_, at, end, i) = items[c_start];
+                out.push((i, 0, end - at));
+            } else if clen == 2 {
+                let mut a = items[c_start];
+                let mut b = items[c_start + 1];
+                if a.3 > b.3 {
+                    std::mem::swap(&mut a, &mut b);
+                }
+                // `a` is earlier, `b` is later (`b` wins over `a`).
+                if a.1 < b.1 {
+                    out.push((a.3, 0, b.1 - a.1));
+                }
+                out.push((b.3, 0, b.2 - b.1));
+                if a.2 > b.2 {
+                    out.push((a.3, b.2 - a.1, a.2 - b.2));
                 }
             } else {
-                // Still merge any intervals starting in `(at, new_hi]` so the map stays coalesced.
-                for (&lo, &hi) in spans.range((std::ops::Bound::Excluded(at), std::ops::Bound::Included(new_hi))) {
-                    new_hi = new_hi.max(hi);
-                    to_remove.push(lo);
-                }
-            }
+                let out_mark = out.len();
+                let cluster = &mut items[c_start..c_end];
+                cluster.sort_unstable_by_key(|&(_, _, _, i)| std::cmp::Reverse(i));
+                spans.clear();
+                for &(_, at, end, i) in cluster.iter() {
+                    let mut new_lo = at;
+                    let mut new_hi = end;
+                    let mut cursor = at;
+                    to_remove.clear();
 
-            for &k in to_remove.iter() {
-                spans.remove(&k);
+                    if let Some((&lo, &hi)) = spans.range(..=at).next_back() {
+                        if hi >= at {
+                            new_lo = lo;
+                            new_hi = new_hi.max(hi);
+                            if hi > at {
+                                cursor = cursor.max(hi);
+                            }
+                            to_remove.push(lo);
+                        }
+                    }
+
+                    if cursor < end {
+                        for (&lo, &hi) in spans.range((std::ops::Bound::Excluded(at), std::ops::Bound::Included(end))) {
+                            let stop = lo.min(end);
+                            if stop > cursor {
+                                out.push((i, cursor - at, stop - cursor));
+                            }
+                            cursor = cursor.max(hi);
+                            new_hi = new_hi.max(hi);
+                            to_remove.push(lo);
+                        }
+                        if cursor < end {
+                            out.push((i, cursor - at, end - cursor));
+                        }
+                    } else {
+                        for (&lo, &hi) in spans.range((std::ops::Bound::Excluded(at), std::ops::Bound::Included(new_hi))) {
+                            new_hi = new_hi.max(hi);
+                            to_remove.push(lo);
+                        }
+                    }
+
+                    for &k in to_remove.iter() {
+                        spans.remove(&k);
+                    }
+                    spans.insert(new_lo, new_hi);
+                }
+                // Keep cluster outputs sorted by destination start offset so the whole
+                // output slice stays sorted by `(to, at + shift)`.
+                out[out_mark..].sort_unstable_by_key(|&(i, shift, _)| get(i).1 + shift);
             }
-            spans.insert(new_lo, new_hi);
+            c_start = c_end;
         }
-        out
-    })
+    });
 }
 
-fn trim_overlapping_copies<'a>(copies: &[CopyRef<'a>]) -> Vec<CopyRef<'a>> {
-    let kept = trim_overlapping_indices(copies.len(), |i| {
-        let c = &copies[i];
-        (c.to.as_raw() as usize, c.at, c.len)
-    });
-    kept.into_iter()
-        .map(|(i, shift, len)| {
-            let c = &copies[i];
-            CopyRef {
-                class: c.class,
-                to: c.to,
-                from: c.from,
-                offset: c.offset + shift,
-                at: c.at + shift,
-                len,
-            }
-        })
-        .collect()
+#[cfg(test)]
+fn trim_overlapping_indices(n: usize, get: impl Fn(usize) -> (usize, u64, u64)) -> Vec<(usize, u64, u64)> {
+    let mut out = Vec::new();
+    trim_overlapping_indices_into(n, get, &mut out);
+    out
 }
 
 /// The copies `copies` in the order they were taken, as the copy
@@ -6824,10 +6881,13 @@ impl Host {
         };
         let total = pieces.len() + up.len() + heap.as_ref().map_or(0, |(q, _)| q.len());
         if total > 0 {
-            if !pieces.is_empty() {
+        if !pieces.is_empty() {
+            {
+                let _s = crate::submitzones::sub(crate::submitzones::SUB_SPARSE_SEND);
                 crate::sparse::send(self);
-                self.copies_behind_tiles();
             }
+            self.copies_behind_tiles();
+        }
             let mut copies: Vec<CopyRef<'_>> = Vec::with_capacity(total);
             for c in &pieces {
                 copies.push(CopyRef {
@@ -6861,7 +6921,10 @@ impl Host {
                     });
                 }
             }
-            self.copy_send_refs(number, &copies);
+            {
+                let _s = crate::submitzones::sub(crate::submitzones::SUB_COPY_SEND);
+                self.copy_send_refs(number, &copies);
+            }
             drop(copies);
             if !pieces.is_empty() {
                 crate::pieces::sent(&pieces);
@@ -6894,6 +6957,7 @@ impl Host {
         if owned.is_empty() {
             return;
         }
+        let _s_rb = crate::submitzones::sub(crate::submitzones::SUB_READBACK_UP);
         self.graphics_send(crate::queues::SEND_READBACK, |t| {
             owned
                 .iter()
@@ -6949,6 +7013,7 @@ impl Host {
         if owned.is_empty() {
             return;
         }
+        let _s_rb = crate::submitzones::sub(crate::submitzones::SUB_READBACK_UP);
         let (owned, up): (Vec<_>, Vec<_>) = owned.into_iter().partition(|send| send.copy.readback().is_some());
         if !up.is_empty() {
             let copies: Vec<CopyUp> = up
@@ -6977,6 +7042,7 @@ impl Host {
         if owned.is_empty() {
             return;
         }
+        let _s_rb = crate::submitzones::sub(crate::submitzones::SUB_READBACK_UP);
         self.graphics_send(crate::queues::SEND_READBACK, |t| owned.iter().any(|send| t.names(std::sync::Arc::as_ptr(&send.copy) as usize)));
         let Some((lease, list)) = self.small_list() else {
             fail(format_args!("no host list to send readback objects' bytes up"));
@@ -7085,9 +7151,122 @@ impl Host {
             return;
         }
         let opt = crate::perf_flags::opt_copy_batch();
+        if opt && !crate::perf_flags::opt_copy_on_graphics() {
+            thread_local! {
+                static TRIMMED: std::cell::RefCell<Vec<(usize, u64, u64)>> = const { std::cell::RefCell::new(Vec::new()) };
+            }
+            TRIMMED.with(|cell| {
+                let mut trimmed = cell.borrow_mut();
+                if copies.len() == 1 {
+                    trimmed.clear();
+                    if copies[0].len != 0 {
+                        trimmed.push((0, 0, copies[0].len));
+                    }
+                } else {
+                    let _s = crate::submitzones::sub(crate::submitzones::SUB_COPY_TRIM);
+                    trim_overlapping_indices_into(
+                        copies.len(),
+                        |i| {
+                            let c = &copies[i];
+                            (c.to.as_raw() as usize, c.at, c.len)
+                        },
+                        &mut trimmed,
+                    );
+                }
+                if trimmed.is_empty() {
+                    return;
+                }
+                let Some((lease, list)) = ({
+                    let _s = crate::submitzones::sub(crate::submitzones::SUB_COPY_OPEN);
+                    self.copy_list()
+                }) else {
+                    fail(format_args!("no list for the copy queue"));
+                };
+                let mut local = [0u64; 2 * COPY_CLASSES];
+                // SAFETY: the list's last submission finished; live buffers (the
+                // caller keeps them until this one has). `trimmed` is disjoint
+                // and sorted by `(to, at + shift)`, so touching copies are adjacent.
+                let sent = unsafe {
+                    crate::submitzones::host(|| -> windows::core::Result<()> {
+                        {
+                            let _s = crate::submitzones::sub(crate::submitzones::SUB_COPY_REC);
+                            let mut i = 0usize;
+                            while i < trimmed.len() {
+                                let (idx0, shift0, mut len) = trimmed[i];
+                                let first = &copies[idx0];
+                                let at0 = first.at + shift0;
+                                let off0 = first.offset + shift0;
+                                let to_raw = first.to.as_raw();
+                                let from_raw = first.from.as_raw();
+                                while i + 1 < trimmed.len() {
+                                    let (idx1, shift1, len1) = trimmed[i + 1];
+                                    let next = &copies[idx1];
+                                    if next.class as usize == first.class as usize
+                                        && next.to.as_raw() == to_raw
+                                        && next.from.as_raw() == from_raw
+                                        && at0 + len == next.at + shift1
+                                        && off0 + len == next.offset + shift1
+                                    {
+                                        len += len1;
+                                        i += 1;
+                                    } else {
+                                        break;
+                                    }
+                                }
+                                list.CopyBufferRegion(first.to, at0, first.from, off0, len);
+                                local[2 * first.class as usize] += 1;
+                                local[2 * first.class as usize + 1] += len;
+                                i += 1;
+                            }
+                        }
+                        {
+                            let _s = crate::submitzones::sub(crate::submitzones::SUB_COPY_EXEC);
+                            list.Close()?;
+                            self.copy_queue.ExecuteCommandLists(&[Some(list.cast()?)]);
+                        }
+                        Ok(())
+                    })
+                };
+                if let Err(e) = sent {
+                    fail(format_args!("copies could not be sent on the copy queue ({e})"));
+                }
+                keep_copy(number, (lease, list));
+                for (idx, val) in local.into_iter().enumerate() {
+                    if val != 0 {
+                        COPY_COUNTS[idx].fetch_add(val, Ordering::Relaxed);
+                    }
+                }
+                COPY_COUNTS[COPY_LIST_COUNT].fetch_add(1, Ordering::Relaxed);
+                COPIES_UNSIGNALLED.store(true, Ordering::Relaxed);
+            });
+            return;
+        }
         let trimmed_storage;
         let copies = if opt && copies.len() > 1 {
-            trimmed_storage = trim_overlapping_copies(copies);
+            let _s = crate::submitzones::sub(crate::submitzones::SUB_COPY_TRIM);
+            let mut kept = Vec::new();
+            trim_overlapping_indices_into(
+                copies.len(),
+                |i| {
+                    let c = &copies[i];
+                    (c.to.as_raw() as usize, c.at, c.len)
+                },
+                &mut kept,
+            );
+            trimmed_storage = kept
+                .into_iter()
+                .map(|(i, shift, len)| {
+                    let c = &copies[i];
+                    CopyRef {
+                        class: c.class,
+                        to: c.to,
+                        from: c.from,
+                        offset: c.offset + shift,
+                        at: c.at + shift,
+                        len,
+                    }
+                })
+                .collect::<Vec<_>>();
             if trimmed_storage.is_empty() {
                 return;
             }
@@ -7283,7 +7462,10 @@ impl Host {
             first_list = Some((lease, list));
         }
         for run in &mut runs {
-            let Some((lease, list)) = first_list.take().or_else(|| self.copy_list()) else {
+            let Some((lease, list)) = first_list.take().or_else(|| {
+                let _s = crate::submitzones::sub(crate::submitzones::SUB_COPY_OPEN);
+                self.copy_list()
+            }) else {
                 fail(format_args!("no list for the copy queue"));
             };
             let mut local = [0u64; 2 * COPY_CLASSES];
@@ -7291,9 +7473,15 @@ impl Host {
             // caller keeps them until this one has).
             let sent = unsafe {
                 crate::submitzones::host(|| -> windows::core::Result<()> {
-                    emit_run(&list, run, &mut local);
-                    list.Close()?;
-                    self.copy_queue.ExecuteCommandLists(&[Some(list.cast()?)]);
+                    {
+                        let _s = crate::submitzones::sub(crate::submitzones::SUB_COPY_REC);
+                        emit_run(&list, run, &mut local);
+                    }
+                    {
+                        let _s = crate::submitzones::sub(crate::submitzones::SUB_COPY_EXEC);
+                        list.Close()?;
+                        self.copy_queue.ExecuteCommandLists(&[Some(list.cast()?)]);
+                    }
                     Ok(())
                 })
             };
@@ -7401,12 +7589,17 @@ impl Host {
         let _zone = larp_tracy::zone!("texture_send");
         // The mip handles' first: a handle's slots are made again after its
         // texture's copies, under the same holds.
-        self.mips_send(number);
+        {
+            let _s = crate::submitzones::sub(crate::submitzones::SUB_MIPS_SEND);
+            self.mips_send(number);
+        }
         if let Some(drained) = crate::texevents::take() {
+            let _s = crate::submitzones::sub(crate::submitzones::SUB_TEX_DRAIN);
             self.texture_drain(number, drained);
         }
         let due = crate::texevents::due();
         if !due.is_empty() {
+            let _s = crate::submitzones::sub(crate::submitzones::SUB_TEX_MIRROR);
             let began = std::time::Instant::now();
             for handle in due {
                 crate::descriptor::mirror_now(handle);
@@ -9986,7 +10179,10 @@ impl Host {
         // Tile mappings of reserved buffers (`crate::sparse`): the memory of
         // what the lists of this submission and later ones use, on the
         // graphics queue ahead of them.
-        crate::sparse::send(self);
+        {
+            let _s = crate::submitzones::sub(crate::submitzones::SUB_SPARSE_SEND);
+            crate::sparse::send(self);
+        }
         crate::submitzones::to(crate::submitzones::Place::CardBefore);
         let card = self.card_before(runs, flown);
         if let Some(check) = card.as_ref().and_then(|c| c.check.clone()) {
