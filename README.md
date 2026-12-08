@@ -24,7 +24,7 @@ A high-performance **Xbox Series X|S → Windows 11 x64 compatibility and transl
   - **Profiler & Telemetry Additions**: Separate `layer: upscaler (FSR)` / `layer: upscaler (DLSS)` GPU timing zones (`LARP_CARD_TIMES=1`) and opt-in per-stage + sub-stage CPU submission profiling (`LARP_SUBMIT_PROFILE=1`).
 - **1:1 HLSL Shader Replacements (`shaders/replace/`, `apps/larp/build.rs`)**
   - Exact, bit-accurate HLSL reconstructions of hot translated console shaders (depth-of-field CoC/bicubic upsample, 64×64 tile auto-exposure histogram, and alpha-tested foliage G-buffer shading with early cutout discard) compiled cleanly through `dxc.exe` with zero visual changes.
-  - Compiles all 89 replacement shaders with `-Dprecise=` by default (override at build time with `LARP_REPLACE_PRECISE=1`), strips 5,829 SPIRV-Cross inlined `mul_legacy`/`-0` tie-breaker guards across 68 replacement shaders, and replaces software `mul_legacy`/ALU wrappers with native 1-op HLSL so `dxc` and `amdxc64` contract FMAs and cut register pressure.
+  - Compiles all 89 replacement shaders with `-Dprecise=` by default (override at build time with `LARP_REPLACE_PRECISE=1`) and replaces software `mul_legacy`/ALU wrappers in the 6 instruction-lowered compute shaders with native 1-op HLSL so `dxc` and `amdxc64` contract FMAs and cut register pressure.
 
 ---
 
