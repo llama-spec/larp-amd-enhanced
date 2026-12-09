@@ -234,6 +234,17 @@ impl GraphicsState {
         true
     }
 
+    /// Whether this graphics pipeline is a fullscreen/screen-space pass
+    /// (no vertex inputs, no depth/stencil testing, at least one render
+    /// target, triangle topology): never skipped under `LARP_COMPILE_ASYNC`.
+    pub(crate) fn screen_pass(&self) -> bool {
+        self.inputs.is_empty()
+            && (self.depth_format == DXGI_FORMAT_UNKNOWN
+                || (!self.depth.DepthEnable.as_bool() && !self.depth.StencilEnable.as_bool()))
+            && self.targets.NumRenderTargets > 0
+            && self.topology == D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE
+    }
+
     /// Everything the state holds, as text: part of a pipeline's name in
     /// its blob on disk and of the key a title pipeline has across runs.
     pub(crate) fn describe(&self) -> String {

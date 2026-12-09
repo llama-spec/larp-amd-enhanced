@@ -24,6 +24,37 @@ const ORIGIN: u32 = 0;
 /// frame early).
 const TOKEN_ON_TIMEOUT: u32 = 2;
 const SIXTIETH: Duration = Duration::from_micros(16_667);
+/// Final spin-wait margin before a frame-wait deadline (`250 us`), limiting
+/// tail CPU spin under core saturation while keeping sub-millisecond pacing.
+const SPIN_MARGIN: Duration = Duration::from_micros(250);
+
+fn sleep_spin_split(wait: Duration) -> (Duration, Duration) {
+    if wait.is_zero() {
+        return (Duration::ZERO, Duration::ZERO);
+    }
+    if wait > SPIN_MARGIN {
+        (wait - SPIN_MARGIN, SPIN_MARGIN)
+    } else {
+        (Duration::ZERO, wait)
+    }
+}
+
+/// Hybrid sleep + `SPIN_MARGIN` spin tail wait for sub-millisecond frame pacing.
+fn sleep_then_spin(wait: Duration) {
+    if wait.is_zero() {
+        return;
+    }
+    let Some(deadline) = Instant::now().checked_add(wait) else {
+        return;
+    };
+    let (coarse, _) = sleep_spin_split(wait);
+    if !coarse.is_zero() {
+        std::thread::sleep(coarse);
+    }
+    while Instant::now() < deadline {
+        std::hint::spin_loop();
+    }
+}
 
 struct Clock {
     start: Instant,
@@ -178,10 +209,10 @@ pub(crate) extern "system" fn wait(
     }
     crate::framewaits::slept(wait.min(limit).as_micros() as u64);
     let hr = if wait > limit {
-        std::thread::sleep(limit);
+        sleep_then_spin(limit);
         TIMEOUT
     } else {
-        std::thread::sleep(wait);
+        sleep_then_spin(wait);
         last(kind).fetch_max(tick, Ordering::Relaxed);
         if even {
             // The begin kept on the even schedule when on time (the sleep's few hundred

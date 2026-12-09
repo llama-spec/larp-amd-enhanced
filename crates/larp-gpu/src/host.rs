@@ -609,7 +609,7 @@ fn copy_runs_core(n: usize, get: impl Fn(usize) -> (usize, u64, u64)) -> Vec<Vec
             entry.spans.add(at, end_at, scratch);
             runs.last_mut().unwrap().push(i);
         }
-        if run_map.capacity().saturating_mul(std::mem::size_of::<(usize, GenSpans)>()) > KEEP_BYTES {
+        if run_map.capacity().saturating_mul(std::mem::size_of::<(usize, GenSpans)>()) > keep_bytes() {
             run_map.clear();
             run_map.shrink_to_fit();
         }
@@ -3911,7 +3911,25 @@ impl Deferred {
 /// through `crate::list`'s idle ones; rtoff1 had 887 alive), and bounds
 /// what clearing a map costs (it walks the map's whole capacity). Not
 /// measured: how large lists' containers grow.
-pub(crate) const KEEP_BYTES: usize = 256 << 10;
+/// Default per-container reuse capacity ceiling in KiB (`LARP_LIST_KEEP_KB`,
+/// 64 KiB by default; was 256 KiB).
+const KEEP_KB: usize = 64;
+
+pub(crate) fn keep_bytes() -> usize {
+    static KEEP: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(usize::MAX);
+    match KEEP.load(Ordering::Relaxed) {
+        usize::MAX => {
+            let kb = std::env::var("LARP_LIST_KEEP_KB")
+                .ok()
+                .and_then(|v| v.trim().parse().ok())
+                .unwrap_or(KEEP_KB);
+            let bytes = kb.saturating_mul(1 << 10).min(usize::MAX - 1);
+            KEEP.store(bytes, Ordering::Relaxed);
+            bytes
+        }
+        bytes => bytes,
+    }
+}
 
 /// The per-list maps' and sets' hasher: their keys are pointers,
 /// addresses and small numbers the layer makes, each mixed once
@@ -3920,7 +3938,7 @@ pub(crate) type FastHash = std::hash::BuildHasherDefault<crate::descriptor::stag
 pub(crate) type FastMap<K, V> = std::collections::HashMap<K, V, FastHash>;
 pub(crate) type FastSet<K> = std::collections::HashSet<K, FastHash>;
 
-/// Emptied for the next use, with its capacity kept up to [`KEEP_BYTES`].
+/// Emptied for the next use, with its capacity kept up to [`keep_bytes`].
 /// The elements are dropped in the same order either way.
 pub(crate) trait Reuse {
     fn reuse(&mut self);
@@ -3928,7 +3946,7 @@ pub(crate) trait Reuse {
 
 impl<T> Reuse for Vec<T> {
     fn reuse(&mut self) {
-        if self.capacity().saturating_mul(std::mem::size_of::<T>()) > KEEP_BYTES {
+        if self.capacity().saturating_mul(std::mem::size_of::<T>()) > keep_bytes() {
             *self = Vec::new();
         } else {
             self.clear();
@@ -3938,7 +3956,7 @@ impl<T> Reuse for Vec<T> {
 
 impl<K, V, S: Default> Reuse for std::collections::HashMap<K, V, S> {
     fn reuse(&mut self) {
-        if self.capacity().saturating_mul(std::mem::size_of::<(K, V)>()) > KEEP_BYTES {
+        if self.capacity().saturating_mul(std::mem::size_of::<(K, V)>()) > keep_bytes() {
             *self = Self::default();
         } else {
             self.clear();
@@ -3948,7 +3966,7 @@ impl<K, V, S: Default> Reuse for std::collections::HashMap<K, V, S> {
 
 impl<K, S: Default> Reuse for std::collections::HashSet<K, S> {
     fn reuse(&mut self) {
-        if self.capacity().saturating_mul(std::mem::size_of::<K>()) > KEEP_BYTES {
+        if self.capacity().saturating_mul(std::mem::size_of::<K>()) > keep_bytes() {
             *self = Self::default();
         } else {
             self.clear();
@@ -10036,6 +10054,7 @@ impl Host {
                     }
                 }
             }
+            let was_untouched = !own && list.untouched();
             list.run_deferred(&mut batch);
             crate::submitzones::to(crate::submitzones::Place::Preludes);
             firsts.push(lists.len());
@@ -10052,10 +10071,15 @@ impl Host {
             crate::cardzones::layers_before(i, queue);
             // A list given back with nothing recorded since (that of a
             // title list submitted again with no reset) is not run: its
-            // allocator may have been reset since.
+            // allocator may have been reset since. Only skip empty
+            // title-owned lists (`!own`), never internal layer lists such as
+            // `present()`, `rt`, or `capture` which record directly onto
+            // `list.list` without touching `deferred`.
             if list.released()
-                || (crate::perf_flags::opt_skip_empty_lists()
-                    && list.untouched()
+                || (!own
+                    && !crate::pix::capturing()
+                    && crate::perf_flags::opt_skip_empty_lists()
+                    && was_untouched
                     && !list.has_non_state_cmd()
                     && !repeat.syncs)
             {

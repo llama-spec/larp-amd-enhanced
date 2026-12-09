@@ -38,7 +38,7 @@
 //! (`crate::texevents`).
 
 use std::ffi::c_void;
-use std::sync::OnceLock;
+use std::sync::{Mutex, OnceLock};
 
 use windows::Win32::Graphics::Direct3D12::{D3D12_RESOURCE_DESC, D3D12_RESOURCE_STATES, ID3D12Resource};
 use windows::Win32::Graphics::Dxgi::{CreateDXGIFactory2, DXGI_CREATE_FACTORY_FLAGS, IDXGIAdapter, IDXGIFactory4};
@@ -58,12 +58,35 @@ unsafe extern "C" {
         saved: *mut u64,
     ) -> HRESULT;
     fn larp_d3d12ma_bytes(heaps: *mut c_void, all: *mut u64, taken: *mut u64);
-    fn larp_d3d12ma_blocks(heaps: *mut c_void, count: *mut u64, bytes: *mut u64);
+    fn larp_d3d12ma_blocks(heaps: *mut c_void, count: *mut u64, bytes: *mut u64, spare: *mut u64);
+    fn larp_d3d12ma_spares(heaps: *mut c_void, count: u64, max_release: u64) -> i32;
 }
 
-/// The size of a heap of the pools': textures of up to this are cut from
-/// such heaps (the allocator's own default size for its heaps).
-pub(crate) const BLOCK: u64 = 64 << 20;
+/// Default size of a heap of the pools' (`64 MiB`): used on adapters with
+/// `>= 9 GiB` DXGI budget or when no card budget is reported.
+pub(crate) const BLOCK_LARGE: u64 = 64 << 20;
+/// Tighter heap size (`32 MiB`) used when live DXGI budget is `< 9 GiB` to
+/// cut empty heap fragmentation nearly in half without visual loss.
+pub(crate) const BLOCK_TIGHT: u64 = 32 << 20;
+const BLOCK_TIGHT_UNDER: u64 = 9 << 30;
+
+static BLOCK_SIZE: OnceLock<u64> = OnceLock::new();
+
+/// Chooses the pool heap block size (`32 MiB` when `0 < budget < 9 GiB`,
+/// otherwise `64 MiB`).
+pub(crate) fn choose_block_size(budget: u64) -> u64 {
+    if budget > 0 && budget < BLOCK_TIGHT_UNDER {
+        BLOCK_TIGHT
+    } else {
+        BLOCK_LARGE
+    }
+}
+
+/// Active pool heap block size, initialized once from live DXGI budget when
+/// creating the D3D12MA allocator (`32 MiB` under `9 GiB`, else `64 MiB`).
+pub(crate) fn block_size() -> u64 {
+    BLOCK_SIZE.get().copied().unwrap_or(BLOCK_LARGE)
+}
 
 /// The allocator and its pools (the shim's `Heaps`), kept for the run.
 struct Allocator(*mut c_void);
@@ -75,7 +98,59 @@ unsafe impl Sync for Allocator {}
 
 static ALLOCATOR: OnceLock<Option<Allocator>> = OnceLock::new();
 
+/// Synchronizes desired vs. applied empty-heap retention across allocator
+/// initialization and concurrent [`keep_spares`] calls.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct SpareState {
+    desired: usize,
+    applied: Option<usize>,
+    has_excess: bool,
+}
+
+impl SpareState {
+    const fn new(initial: usize) -> Self {
+        Self {
+            desired: initial,
+            applied: None,
+            has_excess: false,
+        }
+    }
+
+    fn apply_initial<T>(&mut self, alloc: T, apply: impl FnOnce(T, usize) -> bool) {
+        let count = self.desired;
+        self.has_excess = apply(alloc, count);
+        self.applied = Some(count);
+    }
+
+    fn update<T>(&mut self, count: usize, alloc: Option<T>, apply: impl FnOnce(T, usize) -> bool) -> bool {
+        self.desired = count;
+        let Some(alloc) = alloc else {
+            return false;
+        };
+        if self.applied == Some(count) && !self.has_excess {
+            return false;
+        }
+        self.has_excess = apply(alloc, count);
+        self.applied = Some(count);
+        true
+    }
+}
+
+/// How many empty heaps each pool keeps and whether excess empty heaps
+/// remain to shed; serialized so allocator creation and concurrent
+/// [`keep_spares`] calls cannot race or apply counts out of order.
+static SPARE_STATE: Mutex<SpareState> = Mutex::new(SpareState::new(crate::cardmem::SPARES_TIGHT));
+/// Maximum oldest empty heaps released across pools per tick.
+const MAX_SHED_PER_TICK: u64 = 2;
+
 fn allocator(host: &crate::host::Host) -> Option<&'static Allocator> {
+    if let Some(a) = ALLOCATOR.get() {
+        return a.as_ref();
+    }
+    let block = *BLOCK_SIZE.get_or_init(|| {
+        let budget = crate::cardmem::figures().map_or(0, |f| f.budget);
+        choose_block_size(budget)
+    });
     ALLOCATOR
         .get_or_init(|| {
             // SAFETY: plain queries and object creation; the allocator
@@ -85,7 +160,11 @@ fn allocator(host: &crate::host::Host) -> Option<&'static Allocator> {
                     let adapter: IDXGIAdapter = CreateDXGIFactory2::<IDXGIFactory4>(DXGI_CREATE_FACTORY_FLAGS(0))?
                         .EnumAdapterByLuid(host.device.GetAdapterLuid())?;
                     let mut allocator = std::ptr::null_mut();
-                    larp_d3d12ma_create(host.device.as_raw(), adapter.as_raw(), BLOCK, &mut allocator).ok()?;
+                    larp_d3d12ma_create(host.device.as_raw(), adapter.as_raw(), block, &mut allocator).ok()?;
+                    let mut state = SPARE_STATE.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+                    state.apply_initial(allocator, |alloc, desired| {
+                        larp_d3d12ma_spares(alloc, desired as u64, MAX_SHED_PER_TICK) != 0
+                    });
                     Ok(Allocator(allocator))
                 })()
             };
@@ -94,7 +173,7 @@ fn allocator(host: &crate::host::Host) -> Option<&'static Allocator> {
                     tracing::info!(
                         "placed textures: host textures cut from D3D12 Memory Allocator's heaps of {} MB in the \
                          layer's pools, a heap made while the card's budget allows",
-                        BLOCK >> 20
+                        block >> 20
                     );
                     Some(allocator)
                 }
@@ -120,7 +199,7 @@ pub(crate) fn texture(
     let allocator = allocator(host)?;
     let mut texture = std::ptr::null_mut();
     let (mut bytes, mut how, mut saved) = (0u64, 0u32, 0u64);
-    let grow = crate::cardmem::may_grow(BLOCK);
+    let grow = crate::cardmem::may_grow(block_size());
     // SAFETY: the allocator and the device are live; `desc` is a whole
     // description the caller holds; the out pointers are ours.
     let made = unsafe {
@@ -176,16 +255,75 @@ pub(crate) fn bytes() -> Option<[u64; 2]> {
     Some([heaps, taken])
 }
 
-/// The pools' heaps, their count and bytes, and the bytes of all the
-/// allocator's heaps (the rest are heaps of one texture); `None` before
-/// the first texture. A pass over the heaps: for a line, not a frame.
-pub(crate) fn blocks() -> Option<[u64; 3]> {
+/// The pools' heaps, their count and bytes, the bytes of all the
+/// allocator's heaps (the rest are heaps of one texture), and how many of
+/// the pools' heaps are empty and kept; `None` before the first texture. A
+/// pass over the heaps: for a line, not a frame.
+pub(crate) fn blocks() -> Option<[u64; 4]> {
     let allocator = ALLOCATOR.get()?.as_ref()?;
-    let (mut count, mut pooled, mut all, mut taken) = (0u64, 0u64, 0u64, 0u64);
+    let (mut count, mut pooled, mut spare, mut all, mut taken) = (0u64, 0u64, 0u64, 0u64, 0u64);
     // SAFETY: the allocator is live for the run; the out pointers are ours.
     unsafe {
-        larp_d3d12ma_blocks(allocator.0, &mut count, &mut pooled);
+        larp_d3d12ma_blocks(allocator.0, &mut count, &mut pooled, &mut spare);
         larp_d3d12ma_bytes(allocator.0, &mut all, &mut taken);
     }
-    Some([count, pooled, all])
+    Some([count, pooled, all, spare])
+}
+
+/// Says how many empty heaps each of the pools keeps; up to
+/// [`MAX_SHED_PER_TICK`] oldest empty heaps past `count` are released per
+/// tick so VRAM never flushes all excess heaps in one frame. Said once a
+/// frame, and passed to the pools only when `count` changes or excess empty
+/// heaps remain to shed.
+pub(crate) fn keep_spares(count: usize) {
+    let mut state = SPARE_STATE.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    state.update(count, ALLOCATOR.get().and_then(Option::as_ref), |alloc, target| {
+        // SAFETY: the allocator is live for the run and `SPARE_STATE`
+        // serializes every `larp_d3d12ma_spares` call.
+        unsafe { larp_d3d12ma_spares(alloc.0, target as u64, MAX_SHED_PER_TICK) != 0 }
+    });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{BLOCK_LARGE, BLOCK_TIGHT, MAX_SHED_PER_TICK, SpareState, choose_block_size};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    #[test]
+    fn choose_block_size_uses_32mib_under_9gib_and_64mib_otherwise() {
+        const GIB: u64 = 1 << 30;
+        assert_eq!(choose_block_size(0), BLOCK_LARGE);
+        assert_eq!(choose_block_size(8 * GIB), BLOCK_TIGHT);
+        assert_eq!(choose_block_size((9 * GIB) - 1), BLOCK_TIGHT);
+        assert_eq!(choose_block_size(9 * GIB), BLOCK_LARGE);
+        assert_eq!(choose_block_size(16 * GIB), BLOCK_LARGE);
+    }
+
+    #[test]
+    fn sheds_gradually_until_has_excess_clears_then_short_circuits() {
+        let empty = AtomicUsize::new(6);
+        let calls = AtomicUsize::new(0);
+        let apply = |_: (), count: usize| {
+            calls.fetch_add(1, Ordering::Relaxed);
+            let cur = empty.load(Ordering::Relaxed);
+            if cur > count {
+                let release = (cur - count).min(MAX_SHED_PER_TICK as usize);
+                empty.store(cur - release, Ordering::Relaxed);
+                cur - release > count
+            } else {
+                false
+            }
+        };
+        let mut state = SpareState::new(12);
+        state.apply_initial((), apply);
+        assert!(state.update(2, Some(()), apply));
+        assert_eq!(empty.load(Ordering::Relaxed), 4);
+        assert!(state.has_excess);
+        assert!(state.update(2, Some(()), apply));
+        assert_eq!(empty.load(Ordering::Relaxed), 2);
+        assert!(!state.has_excess);
+        let before = calls.load(Ordering::Relaxed);
+        assert!(!state.update(2, Some(()), apply));
+        assert_eq!(calls.load(Ordering::Relaxed), before);
+    }
 }

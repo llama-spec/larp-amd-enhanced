@@ -450,6 +450,54 @@ pub extern "C" fn _register_thread_local_exe_atexit_callback(_callback: usize) {
 
 const ERROR_MOD_NOT_FOUND: u32 = 126;
 const ERROR_PROC_NOT_FOUND: u32 = 127;
+const THREAD_PRIORITY_TIME_CRITICAL: i32 = 15;
+const DEFAULT_TITLE_PRIORITY_MAX: i32 = 1;
+
+fn parse_title_priority_max(raw: Option<&str>) -> Option<i32> {
+    let Some(s) = raw.map(str::trim).filter(|s| !s.is_empty()) else {
+        return Some(DEFAULT_TITLE_PRIORITY_MAX);
+    };
+    if matches!(s.to_ascii_lowercase().as_str(), "off" | "none") {
+        return None;
+    }
+    Some(s.parse::<i32>().unwrap_or(DEFAULT_TITLE_PRIORITY_MAX).clamp(-1, 2))
+}
+
+fn title_priority_max() -> Option<i32> {
+    static MAX: std::sync::OnceLock<Option<i32>> = std::sync::OnceLock::new();
+    *MAX.get_or_init(|| parse_title_priority_max(std::env::var("LARP_TITLE_PRIORITY_MAX").ok().as_deref()))
+}
+
+fn clamped_title_priority(asked: i32, max: Option<i32>) -> i32 {
+    if asked == THREAD_PRIORITY_TIME_CRITICAL {
+        return asked;
+    }
+    match max {
+        Some(cap) => asked.min(cap),
+        None => asked,
+    }
+}
+
+/// Clamps title-requested `SetThreadPriority` calls according to
+/// `LARP_TITLE_PRIORITY_MAX` (`-1..=2`, default `1`, `"off"`/`"none"` disables),
+/// while explicitly preserving `THREAD_PRIORITY_TIME_CRITICAL` (15).
+pub extern "system" fn SetThreadPriority(thread: *mut c_void, priority: i32) -> i32 {
+    let given = clamped_title_priority(priority, title_priority_max());
+    static SEEN: std::sync::Mutex<Vec<(i32, i32)>> = std::sync::Mutex::new(Vec::new());
+    {
+        let mut seen = SEEN.lock().unwrap_or_else(|e| e.into_inner());
+        if !seen.contains(&(priority, given)) {
+            seen.push((priority, given));
+            tracing::info!(
+                asked = priority,
+                given,
+                max = ?title_priority_max(),
+                "SetThreadPriority: {priority} -> {given} (LARP_TITLE_PRIORITY_MAX)"
+            );
+        }
+    }
+    host::set_thread_priority(thread, given)
+}
 
 pub(crate) fn module() -> HleModule {
     HleModule {
@@ -483,6 +531,7 @@ pub(crate) fn module() -> HleModule {
             hle_export!(_invalid_parameter_noinfo_noreturn),
             hle_export!(TerminateProcess),
             hle_export!(SetUnhandledExceptionFilter),
+            hle_export!(SetThreadPriority),
             hle_export!(__p___argc),
             hle_export!(__p___argv),
             hle_export!(_register_thread_local_exe_atexit_callback),
@@ -505,7 +554,7 @@ mod host {
         DisableThreadLibraryCalls, GetModuleFileNameA, GetModuleFileNameW, GetModuleHandleA,
         GetModuleHandleW, GetProcAddress, LoadLibraryExA, LoadLibraryExW,
     };
-    use windows_sys::Win32::System::Threading::TerminateProcess;
+    use windows_sys::Win32::System::Threading::{SetThreadPriority, TerminateProcess};
 
     unsafe extern "C" {
         #[link_name = "exit"]
@@ -587,6 +636,11 @@ mod host {
     pub(super) fn terminate_process(process: *mut c_void, code: u32) -> i32 {
         // SAFETY: see above.
         unsafe { TerminateProcess(process, code) }
+    }
+
+    pub(super) fn set_thread_priority(thread: *mut c_void, priority: i32) -> i32 {
+        // SAFETY: see above.
+        unsafe { SetThreadPriority(thread, priority) }
     }
 
     pub(super) fn set_unhandled_exception_filter(filter: extern "system" fn(*const c_void) -> i32) {

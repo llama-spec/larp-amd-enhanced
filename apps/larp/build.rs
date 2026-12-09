@@ -86,21 +86,102 @@ fn dxc() -> PathBuf {
     "dxc".into()
 }
 
+/// Strips SPIRV-Cross inlined `v_mul_legacy_f32` zero-guards and `-0`
+/// `v_max_f32`/`v_min_f32` sign-bit tie-breakers so dxc/amdxc64 emit native
+/// 1-op multiply/min/max and contract FMAs.
+fn strip_legacy_guards(src: &str) -> Option<String> {
+    let bytes = src.as_bytes();
+    let n = bytes.len();
+    let mut out = String::with_capacity(n);
+    let mut i = 0usize;
+    let mut changed = false;
+
+    while i < n {
+        if bytes[i] == b'(' && i + 1 < n && bytes[i + 1] == b'(' {
+            if let Some(end) = match_mul_legacy(src, i) {
+                i = end;
+                changed = true;
+                continue;
+            }
+            if let Some(end) = match_neg_zero_guard(src, i) {
+                i = end;
+                changed = true;
+                continue;
+            }
+        }
+        let ch = src[i..].chars().next().unwrap();
+        out.push(ch);
+        i += ch.len_utf8();
+    }
+    changed.then_some(out)
+}
+
+fn match_no_parens_until<'a>(s: &'a str, needle: &str) -> Option<&'a str> {
+    let pos = s.find(needle)?;
+    let prefix = &s[..pos];
+    if prefix.is_empty() || prefix.contains('(') || prefix.contains(')') || prefix.contains('\n') {
+        return None;
+    }
+    Some(&s[pos + needle.len()..])
+}
+
+fn match_mul_legacy(src: &str, start: usize) -> Option<usize> {
+    let rest = src[start..].strip_prefix("((")?;
+    let rest = match_no_parens_until(rest, " == 0.0f) || (")?;
+    let rest = match_no_parens_until(rest, " == 0.0f)) ? 0.0f : ")?;
+    Some(src.len() - rest.len())
+}
+
+fn match_neg_zero_guard(src: &str, start: usize) -> Option<usize> {
+    let s = &src[start..];
+    let rest = if let Some(r) = s.strip_prefix("(((") {
+        let r = match_no_parens_until(r, " | ")?;
+        match_no_parens_until(r, ") & 2147483647u) == 0u) ? asfloat(")?
+    } else if let Some(r) = s.strip_prefix("((") {
+        match_no_parens_until(r, " & 2147483647u) == 0u) ? asfloat(")?
+    } else {
+        return None;
+    };
+    let rest = match_no_parens_until(rest, ") : ")?;
+    Some(src.len() - rest.len())
+}
+
 /// One file compiled; written beside the output and renamed, so a reader
 /// never sees half a file, and on failure the old output stays.
-fn compile(dxc: &Path, from: &Path, to: &Path, profile: &str, keep_precise: bool) -> Result<(), String> {
+fn compile(dxc: &Path, from: &Path, to: &Path, profile: &str, keep_precise: bool, include_dir: &Path) -> Result<(), String> {
     let part = to.with_extension("dxil.part");
+    let mut temp_src: Option<PathBuf> = None;
+    let input: &Path = if !keep_precise {
+        if let Ok(text) = std::fs::read_to_string(from) {
+            if let Some(stripped) = strip_legacy_guards(&text) {
+                let p = to.with_extension("opt.hlsl");
+                std::fs::write(&p, stripped).map_err(|e| format!("{}: {e}", p.display()))?;
+                temp_src = Some(p);
+                temp_src.as_deref().unwrap()
+            } else {
+                from
+            }
+        } else {
+            from
+        }
+    } else {
+        from
+    };
     let mut cmd = Command::new(dxc);
     cmd.args(["-nologo", "-T", profile, "-E", "main", "-HV", "2021", "-O3", "-Qstrip_reflect"]);
     if !keep_precise {
         cmd.arg("-Dprecise=");
     }
+    cmd.arg("-I").arg(include_dir);
     let run = cmd
-        .arg(from)
+        .arg(input)
         .arg("-Fo")
         .arg(&part)
         .output()
         .map_err(|e| format!("dxc ({}) did not start: {e}; name the compiler in DXC", dxc.display()))?;
+    if let Some(p) = temp_src {
+        let _ = std::fs::remove_file(p);
+    }
     if !run.status.success() {
         return Err(format!("{}:\n{}", from.display(), String::from_utf8_lossy(&run.stderr)));
     }
@@ -154,7 +235,7 @@ fn replacements() {
         if modified(&to).is_some_and(|made| Some(made) >= from && Some(made) >= include) {
             continue;
         }
-        if let Err(e) = compile(compiler.get_or_insert_with(dxc), path, &to, profile, keep_precise) {
+        if let Err(e) = compile(compiler.get_or_insert_with(dxc), path, &to, profile, keep_precise, &sources) {
             failed.push(e);
         }
     }

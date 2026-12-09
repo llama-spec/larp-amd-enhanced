@@ -67,7 +67,11 @@ pub(crate) fn opt_skip_empty_lists() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| {
         let on = std::env::var_os("LARP_SKIP_EMPTY_LISTS")
-            .is_some_and(|v| v == "1" || v.eq_ignore_ascii_case("on"));
+            .or_else(|| std::env::var_os("LARP_OPT_SKIP_UNTOUCHED_LISTS"))
+            .is_none_or(|v| {
+                let s = v.to_string_lossy();
+                !matches!(s.trim().to_ascii_lowercase().as_str(), "0" | "off" | "false" | "no")
+            });
         tracing::info!(
             on,
             "perf: skip submitting untouched empty command lists (LARP_SKIP_EMPTY_LISTS)"

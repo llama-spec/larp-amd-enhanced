@@ -580,9 +580,24 @@ pub(crate) fn ready(p: &Arc<Pending>) -> Option<&HostPipeline> {
         }
     }
     if p.made.get().is_none() {
+        if quad_wait_skips(p.lasting(), p.base.is_some(), quad_variant_waits()) {
+            // `quad_mask` variant: `draw::State::quad_pipeline` seamlessly falls
+            // back to the base pipeline while workers compile the variant.
+            start(p, REQUESTED);
+            return None;
+        }
         start(p, REQUESTED);
         raise_maker(p);
+        let screen_pass = p
+            .graphics
+            .as_deref()
+            .or_else(|| p.base.as_ref().and_then(|b| b.graphics.as_deref()))
+            .is_some_and(GraphicsState::screen_pass);
+        if !p.lasting() && !p.computes() && !screen_pass && !holding_input() && compile_async() {
+            return None;
+        }
         if !p.lasting()
+            && !screen_pass
             && let Some(budget) = pipeline_wait_budget()
         {
             wait_budgeted(p, frame, budget);
@@ -596,6 +611,41 @@ pub(crate) fn ready(p: &Arc<Pending>) -> Option<&HostPipeline> {
         }
     }
     p.made.get()?.as_ref()
+}
+
+/// A quad mask variant that is not lasting is never waited for unless
+/// `LARP_QUAD_VARIANT_WAIT=1`: its draw falls back seamlessly to the base
+/// pipeline meanwhile (`draw::State::quad_pipeline`).
+fn quad_wait_skips(lasting: bool, is_quad_variant: bool, quad_variant_waits: bool) -> bool {
+    !lasting && is_quad_variant && !quad_variant_waits
+}
+
+fn quad_variant_waits() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = std::env::var("LARP_QUAD_VARIANT_WAIT").as_deref() == Ok("1");
+        if on {
+            tracing::info!("pipelines: draws wait for their quad mask variant being made (LARP_QUAD_VARIANT_WAIT)");
+        }
+        on
+    })
+}
+
+/// Opt-in (`LARP_COMPILE_ASYNC=1`): in-world non-lasting graphics pipelines
+/// compile asynchronously on background workers without blocking draws.
+fn compile_async() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = std::env::var("LARP_COMPILE_ASYNC").ok().is_some_and(|v| {
+            matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "on" | "true" | "yes")
+        });
+        if on {
+            tracing::info!(
+                "pipelines: in-world non-lasting graphics PSOs compile asynchronously without blocking draws (LARP_COMPILE_ASYNC)"
+            );
+        }
+        on
+    })
 }
 
 fn parse_wait_budget(raw: Option<&str>) -> Option<Duration> {
@@ -1690,7 +1740,7 @@ fn workers() -> bool {
                             tracing::debug!(worker = i, "host pipeline workers: one ends after the drawn hold");
                             return;
                         };
-                        let low = of_rest && DRAWN_RELEASED.load(Ordering::Relaxed);
+                        let low = !HOLD.load(Ordering::Relaxed) || (of_rest && DRAWN_RELEASED.load(Ordering::Relaxed));
                         if WORKER_RAISED.get(i).is_some_and(|r| r.swap(false, Ordering::Relaxed)) {
                             lowest = None;
                         }

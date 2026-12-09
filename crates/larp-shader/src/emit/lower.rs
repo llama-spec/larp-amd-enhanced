@@ -3009,6 +3009,19 @@ impl<'a> Lower<'a> {
             }
             if console_lanes || one_wave && s.lds_dwords > 0 {
                 s.wave_size = Some(wave);
+            } else if !x.native.wave64
+                && x.native.vgprs >= 64
+                && group >= 32
+                && group % 32 == 0
+                && {
+                    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+                    *ON.get_or_init(|| {
+                        std::env::var_os("LARP_NATIVE_WAVE32")
+                            .is_none_or(|v| v != "0" && !v.eq_ignore_ascii_case("off"))
+                    })
+                }
+            {
+                s.wave_size = Some(32);
             }
         }
         let mut no_barrier = HashSet::new();
