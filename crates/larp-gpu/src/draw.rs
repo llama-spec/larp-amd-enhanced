@@ -465,7 +465,7 @@ pub(crate) struct State {
     tables_gone: bool,
     /// The blocks the list handed out to the title (`list.rs`,
     /// `allocate_upload`) since its reset.
-    upload_blocks: Vec<UploadBlock>,
+    upload_blocks: UploadBlocks,
     /// The host lists the recording was continued on (cuts at waits).
     part: u64,
     /// Vectors a bind fills and empties again ([`Scratch`]).
@@ -1850,16 +1850,88 @@ fn root_view(list: &HostList, memo: &mut Memo, address: u64, size: u64) -> Optio
 /// of `blocks` the list handed out (on 16 bytes in title memory and in the
 /// list's upload memory alike).
 /// shortcut: found again here, not taken from the list's slot.
+#[derive(Default)]
+struct UploadBlocks {
+    blocks: Vec<UploadBlock>,
+    /// Bounding range `[min_start, max_end)` for O(1) miss rejection.
+    min_start: u64,
+    max_end: u64,
+    /// Last matched block index for O(1) sequential hit.
+    last_hit: usize,
+}
+
+impl UploadBlocks {
+    fn push(&mut self, block: UploadBlock) {
+        let end = block.start.saturating_add(block.len);
+        if self.blocks.is_empty() {
+            self.min_start = block.start;
+            self.max_end = end;
+        } else {
+            self.min_start = self.min_start.min(block.start);
+            self.max_end = self.max_end.max(end);
+        }
+        self.blocks.push(block);
+    }
+
+    #[inline]
+    fn contains(&self, address: u64) -> bool {
+        self.find(address).is_some()
+    }
+
+    #[inline]
+    fn find(&self, address: u64) -> Option<&UploadBlock> {
+        if self.blocks.is_empty() || address < self.min_start || address >= self.max_end {
+            return None;
+        }
+        if let Some(b) = self.blocks.get(self.last_hit)
+            && b.start <= address
+            && address - b.start < b.len
+        {
+            return Some(b);
+        }
+        self.blocks.iter().find(|b| b.start <= address && address - b.start < b.len)
+    }
+
+    #[inline]
+    fn find_mut(&mut self, address: u64) -> Option<&mut UploadBlock> {
+        if self.blocks.is_empty() || address < self.min_start || address >= self.max_end {
+            return None;
+        }
+        if self.last_hit < self.blocks.len() {
+            let b = &self.blocks[self.last_hit];
+            if b.start <= address && address - b.start < b.len {
+                return Some(&mut self.blocks[self.last_hit]);
+            }
+        }
+        let idx = self.blocks.iter().position(|b| b.start <= address && address - b.start < b.len)?;
+        self.last_hit = idx;
+        Some(&mut self.blocks[idx])
+    }
+
+    fn clear_copies(&mut self) {
+        for block in &mut self.blocks {
+            block.copy = None;
+        }
+    }
+
+    fn reuse(&mut self) {
+        crate::host::Reuse::reuse(&mut self.blocks);
+        self.min_start = 0;
+        self.max_end = 0;
+        self.last_hit = 0;
+    }
+}
+
 fn view_bias(
     roots: &[Root],
-    blocks: &[UploadBlock],
+    blocks: &UploadBlocks,
     slot: u8,
     find: impl FnOnce(u64) -> Option<std::sync::Arc<crate::shadow::Shadow>>,
 ) -> u32 {
     let Some(&Root::View(address, _)) = roots.get(usize::from(slot)) else {
         return 0;
     };
-    if blocks.iter().any(|b| b.start <= address && address - b.start < b.len) {
+    if blocks.contains(address) {
         return (address & 15) as u32;
     }
     find(address).map_or(0, |s| {
@@ -2194,7 +2266,7 @@ impl State {
 
     /// Whether `address` lies in a block the list handed out.
     fn in_upload_block(&self, address: u64) -> bool {
-        self.upload_blocks.iter().any(|b| b.start <= address && address - b.start < b.len)
+        self.upload_blocks.contains(address)
     }
 
     /// For a root view at `address` inside a block the list handed out:
@@ -2203,7 +2275,7 @@ impl State {
     /// of the block from there on. The bytes are filled when the list is
     /// submitted, once per block and host list.
     fn upload_view(&mut self, list: &HostList, address: u64) -> Option<(ID3D12Resource, u64, u64, u64)> {
-        let block = self.upload_blocks.iter_mut().find(|b| b.start <= address && address - b.start < b.len)?;
+        let block = self.upload_blocks.find_mut(address)?;
         if block.copy.is_none() {
             let (buffer, offset, gpu, to) = list.scratch_view(block.len)?;
             list.defer_fill(to, block.start as *const u8, block.len as usize, crate::host::StepFrom::FillUpload);
@@ -2597,9 +2669,7 @@ impl State {
     pub(crate) fn replay(&mut self, list: &HostList) {
         crate::cardzones::own(list, crate::cardzones::START);
         self.part += 1;
-        for block in &mut self.upload_blocks {
-            block.copy = None;
-        }
+        self.upload_blocks.clear_copies();
         self.set_again(list);
     }
 
@@ -4174,10 +4244,7 @@ impl State {
                     notes.push(format!("{name} {address:#x}: a null address (a buffer of zeros)"));
                     continue;
                 }
-                let block = self
-                    .upload_blocks
-                    .iter()
-                    .find(|b| b.start <= address && address - b.start < b.len);
+                let block = self.upload_blocks.find(address);
                 let host: Host = match block {
                     // A view inside a block the list handed out: the
                     // block's bytes in the list's upload memory.

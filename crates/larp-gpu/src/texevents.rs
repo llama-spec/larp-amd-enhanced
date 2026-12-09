@@ -1012,6 +1012,11 @@ struct Arena {
 #[derive(Default)]
 struct Queue {
     uploads: Vec<Pending>,
+    /// `(address, index into uploads)` for O(log U + k) release invalidation,
+    /// paired with `[min_upload_addr, max_upload_addr]` for O(1) out-of-range skip.
+    upload_index: BTreeMap<(u64, usize), ()>,
+    min_upload_addr: u64,
+    max_upload_addr: u64,
     /// Title slots the events wrote, to make at the drain.
     mirrors: Vec<u64>,
     /// Title slots to make null at the drain if their host slot still shows
@@ -1023,6 +1028,29 @@ struct Queue {
     /// Uploads into title texture objects' host copies (the video planes),
     /// in event order, their bytes taken at the event ([`take_objects`]).
     objects: Vec<ObjectUpload>,
+}
+
+impl Queue {
+    fn push_upload(&mut self, pending: Pending) {
+        let addr = pending.late.address;
+        let idx = self.uploads.len();
+        if idx == 0 {
+            self.min_upload_addr = addr;
+            self.max_upload_addr = addr;
+        } else {
+            self.min_upload_addr = self.min_upload_addr.min(addr);
+            self.max_upload_addr = self.max_upload_addr.max(addr);
+        }
+        self.uploads.push(pending);
+        self.upload_index.insert((addr, idx), ());
+    }
+
+    fn take_uploads(&mut self) -> Vec<Pending> {
+        self.upload_index.clear();
+        self.min_upload_addr = 0;
+        self.max_upload_addr = 0;
+        std::mem::take(&mut self.uploads)
+    }
 }
 // SAFETY: D3D12 objects are free-threaded; the arena's mapping is written
 // only by the thread that cut the piece.
@@ -1437,7 +1465,7 @@ pub(crate) fn placed(view: &View) {
         // Under the registry's lock: the queue's order is the registry's.
         hosted.queued.fetch_add(1, Relaxed);
         let late = Late::new(hosted, shape, address);
-        with_queue(|q| q.uploads.push(Pending { late: late.clone(), frame }));
+        with_queue(|q| q.push_upload(Pending { late: late.clone(), frame }));
         let _zone = larp_tracy::zone!("texture events: the placement handed to the reader");
         send_late(&late);
     });
@@ -2660,16 +2688,19 @@ fn release(start: u64, len: u64, why: usize) -> u64 {
             // Before the memory goes: a read of it that has not ended is
             // thrown away (`read_late`), and none starts.
             let mut freed = 0;
-            for p in q.uploads.iter().filter(|p| (start..end).contains(&p.late.address)) {
-                let mut state = p.late.state();
-                match std::mem::replace(&mut *state, Bytes::Dropped) {
-                    Bytes::Dropped => continue,
-                    Bytes::Read(_, bytes) => freed += bytes,
-                    Bytes::Waiting | Bytes::Reading => {}
+            if !q.uploads.is_empty() && end > q.min_upload_addr && start <= q.max_upload_addr {
+                for &(_, idx) in q.upload_index.range((start, 0)..(end, 0)).map(|(k, _)| k) {
+                    let p = &q.uploads[idx];
+                    let mut state = p.late.state();
+                    match std::mem::replace(&mut *state, Bytes::Dropped) {
+                        Bytes::Dropped => continue,
+                        Bytes::Read(_, bytes) => freed += bytes,
+                        Bytes::Waiting | Bytes::Reading => {}
+                    }
+                    drop(state);
+                    p.late.settled.notify_all();
+                    add(DROPPED, 1);
                 }
-                drop(state);
-                p.late.settled.notify_all();
-                add(DROPPED, 1);
             }
             q.bytes = q.bytes.saturating_sub(freed);
             q.unbind.extend(unbind);
@@ -2707,7 +2738,7 @@ pub(crate) fn ours(at: usize, len: usize) {
                     );
                     e.hosted.queued.fetch_add(1, Relaxed);
                     // (Read at the drain, after the write.)
-                    q.uploads.push(Pending {
+                    q.push_upload(Pending {
                         late: Late::new(e.hosted.clone(), e.shape.clone(), a),
                         frame: crate::frame::current(),
                     });
@@ -3671,7 +3702,7 @@ pub(crate) fn take() -> Option<Drained> {
                 return Some(None);
             }
             q.bytes = 0;
-            Some(Some((std::mem::take(&mut q.uploads), std::mem::take(&mut q.mirrors), std::mem::take(&mut q.unbind))))
+            Some(Some((q.take_uploads(), std::mem::take(&mut q.mirrors), std::mem::take(&mut q.unbind))))
         });
         match taken {
             Some(taken) => break taken?,

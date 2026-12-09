@@ -65,6 +65,9 @@ struct Clock {
 
 static CLOCK: Mutex<Option<Clock>> = Mutex::new(None);
 static FRAME: AtomicU64 = AtomicU64::new(0);
+/// Current active frame-pacing interval in microseconds (0 before any interval
+/// is set or ticked), updated lock-free alongside [`CLOCK`].
+static INTERVAL_US: AtomicU64 = AtomicU64::new(0);
 /// When the last frame began, for even pacing ([`even_pacing`]).
 static LAST_BEGIN: Mutex<Option<Instant>> = Mutex::new(None);
 
@@ -106,12 +109,20 @@ pub(crate) extern "system" fn set_interval(
         .map(|t| t.load(Ordering::Relaxed))
         .max()
         .unwrap_or(0);
-    *clock() = Some(Clock {
+    let mut guard = clock();
+    INTERVAL_US.store(interval.as_micros().max(1) as u64, Ordering::Relaxed);
+    *guard = Some(Clock {
         start: Instant::now(),
         interval,
         first,
     });
     S_OK
+}
+
+/// Active frame-rate cap in frames per second (`None` before pacing begins).
+pub(crate) fn cap_fps() -> Option<f32> {
+    let us = INTERVAL_US.load(Ordering::Relaxed);
+    (us > 0).then(|| 1_000_000.0 / us as f32)
 }
 
 /// The clock's interval now (a sixtieth before the title set one).
@@ -148,10 +159,13 @@ fn last(kind: u32) -> &'static AtomicU64 {
 /// let the next one end on the same tick), and how long until it.
 fn next_tick(kind: u32) -> (u64, Duration) {
     let mut clock = clock();
-    let c = clock.get_or_insert_with(|| Clock {
-        start: Instant::now(),
-        interval: SIXTIETH,
-        first: 0,
+    let c = clock.get_or_insert_with(|| {
+        INTERVAL_US.store(SIXTIETH.as_micros() as u64, Ordering::Relaxed);
+        Clock {
+            start: Instant::now(),
+            interval: SIXTIETH,
+            first: 0,
+        }
     });
     let elapsed = c.start.elapsed().as_nanos();
     let interval = c.interval.as_nanos().max(1);
