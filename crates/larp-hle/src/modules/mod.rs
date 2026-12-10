@@ -41,7 +41,7 @@ pub mod xuser;
 use crate::HleModule;
 
 pub(crate) fn all() -> Vec<HleModule> {
-    vec![
+    let mut modules = vec![
         kernel::module(),
         xgameruntime::module(),
         gameinput::module(),
@@ -59,7 +59,11 @@ pub(crate) fn all() -> Vec<HleModule> {
         waits::module(),
         xmem::module(),
         xsystem::module(),
-    ]
+    ];
+    if xmem::report_title_memory() {
+        modules.push(xmem::release_module());
+    }
+    modules
 }
 
 /// `LARP_TRAINER=1` (off by default): maps a shared controller page at `0x5A52_4F58_0000`

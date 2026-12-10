@@ -161,7 +161,7 @@ impl Pending {
         // since makes it now; one asking later finds it released.
         // One a draw of an earlier run asked for is made and kept, as if
         // asked for already ([`drawn_before`]).
-        let drawn = !self.computes() && drawn_before(&self.key);
+        let drawn = !self.computes() && drawn_before(&self.key) && can_keep_used_resident();
         let warming = !self.computes() && !drawn && self.asked.load(Ordering::Relaxed) == u64::MAX;
         let (mut made, passed) = super::blobs::unless_on_disk(warming, host);
         if passed {
@@ -344,6 +344,71 @@ static RELEASED: AtomicU64 = AtomicU64::new(0);
 /// Of [`KEPT_FOR_DRAWS`]: kept from their making on because a draw of an
 /// earlier run asked for them ([`drawn_before`]).
 static KEPT_DRAWN: AtomicU64 = AtomicU64::new(0);
+
+/// Maximum previously-used graphics host PSOs kept resident during warmup
+/// (bounded to prevent RAM bloat across thousands of unused PSOs).
+const USED_RESIDENT_CAP: u64 = 5120;
+/// Minimum available physical RAM (2 GiB) required before keeping extra
+/// previously-used graphics PSOs resident during warmup.
+const USED_MIN_AVAILABLE_RAM: u64 = 2 << 30;
+static DRAWN_VRAM_LOW: AtomicBool = AtomicBool::new(false);
+
+fn parse_drawn_pipeline_limit(value: Option<&str>) -> Result<Option<u64>, String> {
+    let Some(v) = value.map(str::trim) else {
+        return Ok(None);
+    };
+    if v.is_empty()
+        || ["default", "unlimited", "none"]
+            .iter()
+            .any(|w| v.eq_ignore_ascii_case(w))
+    {
+        return Ok(None);
+    }
+    v.parse::<u64>().map(Some).map_err(|_| v.to_owned())
+}
+
+fn used_resident_cap() -> u64 {
+    static LIMIT: OnceLock<u64> = OnceLock::new();
+    *LIMIT.get_or_init(|| {
+        let raw = std::env::var("LARP_DRAWN_PIPELINE_LIMIT").ok();
+        match parse_drawn_pipeline_limit(raw.as_deref()) {
+            Ok(Some(limit)) => limit,
+            Ok(None) => USED_RESIDENT_CAP,
+            Err(bad) => {
+                tracing::warn!(
+                    value = %bad,
+                    default = USED_RESIDENT_CAP,
+                    "pipelines: LARP_DRAWN_PIPELINE_LIMIT is not a count; using default cap"
+                );
+                USED_RESIDENT_CAP
+            }
+        }
+    })
+}
+
+fn can_keep_used_resident() -> bool {
+    let cap = used_resident_cap();
+    let kept = KEPT_DRAWN.load(Ordering::Relaxed);
+    if kept >= cap {
+        return false;
+    }
+    if kept.is_multiple_of(64) {
+        if let Some(f) = crate::cardmem::figures().filter(|f| f.budget != 0) {
+            let was_low = DRAWN_VRAM_LOW.load(Ordering::Relaxed);
+            let now_low = if !was_low {
+                f.used >= f.target()
+            } else {
+                let margin = (f.budget / 32).min(256 << 20);
+                f.used >= f.target().saturating_sub(margin)
+            };
+            DRAWN_VRAM_LOW.store(now_low, Ordering::Relaxed);
+        }
+        if crate::host::available_physical_ram().is_some_and(|a| a < USED_MIN_AVAILABLE_RAM) {
+            return false;
+        }
+    }
+    !DRAWN_VRAM_LOW.load(Ordering::Relaxed)
+}
 
 /// `LARP_KEEP_DRAWN` (default on; `0` or `off` turns it off): the graphics
 /// pipelines draws ask for are listed on disk (`super::created::note_drawn`),
@@ -588,15 +653,17 @@ pub(crate) fn ready(p: &Arc<Pending>) -> Option<&HostPipeline> {
         }
         start(p, REQUESTED);
         raise_maker(p);
+        let cull = p.shaders.iter().any(|s| s.cull) && crate::cullfirst::on();
         let screen_pass = p
             .graphics
             .as_deref()
             .or_else(|| p.base.as_ref().and_then(|b| b.graphics.as_deref()))
             .is_some_and(GraphicsState::screen_pass);
-        if !p.lasting() && !p.computes() && !screen_pass && !holding_input() && compile_async() {
+        if !p.lasting() && !p.computes() && !cull && !screen_pass && !holding_input() && compile_async() {
             return None;
         }
         if !p.lasting()
+            && !cull
             && !screen_pass
             && let Some(budget) = pipeline_wait_budget()
         {
@@ -2054,6 +2121,7 @@ mod tests {
             container: Vec::new(),
             translated: OnceLock::new(),
             quad: OnceLock::new(),
+            cull: false,
         });
         Arc::new(Pending::new(vec![shader], None))
     }

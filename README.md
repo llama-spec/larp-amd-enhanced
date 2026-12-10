@@ -24,7 +24,10 @@ A high-performance **Xbox Series X|S → Windows 11 x64 compatibility and transl
   - **Gradual VRAM Heap Shedding & Kept-Mip Ceiling (`d3d12ma/`, `texheap.rs`, `cardmem.rs`, `mips.rs`)**: Dynamically scales kept empty D3D12MA heaps (`2..=12` blocks with `256 MiB` hysteresis, shedding at most `2` oldest empty heaps per tick via `SetSpareBlocks`), uses `8 MiB` blocks for the 4 KiB small-texture pool, and caps unused kept mip textures (`target/24`, `128..512 MiB` at `>= 11 GiB`, overridable via `LARP_KEPT_MIPS_MB`) to prevent VRAM overflow and PCIe shared-RAM paging. Includes opt-in 4-stage `LARP_DYNAMIC_VRAM=1` governor for 8–10 GB cards.
   - **Smooth 1% Lows & Frame Pacing (`frame.rs`, `slotfree.rs`, `pipeline/make.rs`, `host.rs`, `kernel.rs`)**: Sub-millisecond `sleep_then_spin` (`250 µs` spin tail) frame pacing, `O(1)` monotonic cursor in `slotfree.rs`, non-blocking quad-mask pipeline fallback (`LARP_QUAD_VARIANT_WAIT=1` to restore waiting), in-world `THREAD_PRIORITY_LOWEST` pipeline workers, opt-in `LARP_COMPILE_ASYNC=1` (with `screen_pass()` guard), default-on untouched empty title command-list skipping (`LARP_SKIP_EMPTY_LISTS`), `64 KiB` command-list container cap (`LARP_LIST_KEEP_KB`), and `SetThreadPriority` clamping (`LARP_TITLE_PRIORITY_MAX=1`).
   - **AMD `amdxc64` Stability Fixes**: Automatic exclusion of known problematic compiler triggers on RX 9000 series and clean `size_view_handle` handling.
-  - **Profiler & Telemetry Additions**: Separate `layer: upscaler (FSR)` / `layer: upscaler (DLSS)` GPU timing zones (`LARP_CARD_TIMES=1`) and opt-in per-stage + sub-stage CPU submission profiling (`LARP_SUBMIT_PROFILE=1`).
+  - **Cold-Page Skip, Cull-First Sync & RAM Trimming (`cold_skip.rs`, `cullfirst.rs`, `xmem.rs`, `host.rs`, `allocators.rs`, `pipeline/make.rs`, `pager.rs`)**: Per-2 MiB chunk `O(1)` cold-page skipping in `copy_stale`, synchronous depth-pyramid/`BatchCull` compilation (`LARP_CULL_FIRST`), lazy `SEC_RESERVE` physical-page sections, `LARP_TITLE_MEMORY=title` working-set reporting, periodic idle aux-list/scratch/allocator trimming, resident warmup PSO cap (`LARP_DRAWN_PIPELINE_LIMIT`, default `5120`), and non-texture streaming category budget protection (`>= 85%`).
+  - **Ray-Tracing Lifetime Quarantine & Water NaN Guards (`rt.rs`, `shaders/replace/`, `apps/larp/build.rs`)**: GPU-finish quarantine on RT triangle-positions pool ranges and prebuilt BLAS slabs (`RetiredRange`, `Slab::quarantined`), `TRIANGLES` transform-load hoisting, preserved `v_mul_legacy_f32` (`0 * Inf = 0`) on inline-RT/water replacements, and finite-sum guards on water compute passes.
+  - **Xbox Fluent GUI Launcher (`apps/larp-launcher`)**: Standalone Windows GUI with a 4-step first-time setup walkthrough, 4 one-click GPU presets, all 103 F10 settings + all `LARP_*` engine switches, and a live setting inspector with FPS/VRAM/RAM impact meters.
+  - **Profiler & Telemetry Additions**: Separate `layer: upscaler (FSR)` / `layer: upscaler (DLSS)` GPU timing zones (`LARP_CARD_TIMES=1`), live bottleneck `Limit` (`CPU`/`GPU`/`VRAM`) in the F9 overlay, and opt-in per-stage CPU submission profiling (`LARP_SUBMIT_PROFILE=1`).
 - **1:1 HLSL Shader Replacements (`shaders/replace/`, `apps/larp/build.rs`)**
   - Exact, bit-accurate HLSL reconstructions of hot translated console shaders (depth-of-field CoC/bicubic upsample, 64×64 tile auto-exposure histogram, and alpha-tested foliage G-buffer shading with early cutout discard) compiled cleanly through `dxc.exe` with zero visual changes.
   - Compiles all 89 replacement shaders with `-Dprecise=` and strips SPIRV-Cross inlined `mul_legacy` / `-0` `min`/`max` software guards (`strip_legacy_guards()`, toggleable at build time via `LARP_REPLACE_PRECISE=1`), replaces software ALU wrappers in 6 compute shaders with native 1-op HLSL, and optimizes `191ecaed66eea3b1.compute.hlsl` (`[WaveSize(32)]`, hoisted static descriptor handles, and fused `Load4`/`Load2` buffer reads).
@@ -70,7 +73,8 @@ All measurements below were captured on the **RX 9070 XT + Ryzen 9 9950X3D** tes
 | Build / Stage | Medium Scene (4.5k–7k draws) | Heavy Scene (7k–9.5k draws) | Extreme Scene (9.5k–12k+ draws) | Frame Pacing (`P99` / median Δframe) |
 |---|---:|---:|---:|---|
 | **Baseline (Stock `4.5`)** | `33–35 FPS` (`26.6 ms` GPU) | `~28–31 FPS` | `~25–28 FPS` | Baseline reference |
-| **Enhanced (`v29`, current)** | **`53.1 FPS`** avg (**`54.1`** peak, `18.8 ms`) | **`46.5 FPS`** avg (**`51.6`** peak, `21.5 ms`) | **`41.4 FPS`** avg (**`46.0`** peak, `24.3 ms`) | **`P99 22.9–29.1 ms`**, **`1.13–1.55 ms`** median Δ, **0 dropped PSOs** |
+| **Enhanced (`v29`)** | `53.1 FPS` avg (`54.1` peak) | `46.5 FPS` avg (`51.6` peak) | `41.4 FPS` avg (`46.0` peak) | `P99 22.9–29.1 ms`, `0` dropped PSOs |
+| **Enhanced (`v33`, current)** | **`53.5 FPS`** avg (`1.79 ms` prep) | **`50.5 FPS`** avg (`2.22 ms` prep) | **`46.7 FPS`** avg (`2.71 ms` prep; `41.1` at 10k+) | **`0/72` `prep>=4.5ms` spikes**, **`0` errors**, **`0` dropped PSOs** |
 
 ### Per-Pass Highlights (Measured via `LARP_CARD_TIMES=1` & `LARP_SUBMIT_PROFILE=1`)
 - **BVH Builds (`layer: ray-tracing structure builds`)**: `1.1–1.4 ms` → **`0.30–0.53 ms`**
@@ -117,19 +121,44 @@ Xbox Series X|S Binary (.exe + title DLLs)
 
 ---
 
-## 5. Recommended Launch Commands & What Each Option Does
+## 5. How to Start (Quick Start Guide)
 
-### Best Performance Launch (Windows PowerShell)
+### Option A: GUI Launcher (Recommended for All Users)
+
+`larp-launcher.exe` gives you a clean Xbox-themed desktop dashboard with every F10 graphics option, every engine performance switch, plain-English explanations, and one-click presets — no PowerShell commands required.
+
+1. **Download the release EXEs** (`larp.exe` and `larp-launcher.exe`) from the **Releases** page.
+   - If you already have an existing runtime folder (with `data`, `cache`, `bin\fsr`, `bin\dlss`, `bin\shader-replace`), drop both EXEs right into that folder (or its `bin\` folder) — the launcher auto-detects everything automatically.
+   - If you are starting fresh, drop both EXEs into any empty folder — the launcher will automatically create `.\data` and `.\cache` beside itself.
+2. **Double-click `larp-launcher.exe`**. On first launch, the **4-Step Guided Setup** opens automatically:
+   - **Step 1 — Select Your Game Executable**: Click **Browse** and pick your Xbox Series X|S `.exe` (all other folders are auto-detected or optional).
+   - **Step 2 — Choose a Performance Preset**:
+     - **Max FPS (8–12 GB GPU)**: FSR Performance, 1-level-down textures, low shadows/volumetrics/water, low RAM pipeline cap (`3072`).
+     - **Balanced 60 FPS (Recommended)**: FSR Quality + `0.3` sharpening, 60 FPS even pacing, `LARP_TITLE_MEMORY=title`, `5120` pipeline cap, reduced pop-in.
+     - **1:1 Console Fidelity**: Native console defaults across all 103 F10 options + FSR Quality and 60 FPS cap.
+     - **Ultra + Low Pop-In (16 GB+ GPU)**: `2x` LOD distance, 8 HD vehicles, ultra imposters, high RT reflections, and `1024×512` water reflections.
+   - **Step 3 — In-Game Hotkeys**:
+     - **`F9`**: Toggle Performance Overlay (FPS, 1% low, RAM, VRAM, and live `Limit: GPU / CPU / VRAM` bottleneck indicator).
+     - **`F10`**: Open the live in-game Graphics Menu.
+     - **`Alt + Enter`**: Toggle Borderless Fullscreen / Windowed.
+   - **Step 4 — Finish & PLAY**: Saves `launcher.ini` and `settings.ini` and launches immediately.
+3. **Fine-Tuning Anytime**: Hover over any option in **Performance**, **Display & Upscaling**, or **Graphics & RT** to view its **FPS / VRAM / RAM impact meters** and tuning advice in the right-hand inspector panel. You can also click **Copy PowerShell** on the Home screen to export your exact CLI command.
+
+---
+
+### Option B: Command-Line Launch (Windows PowerShell)
 Replace `<larp-dir>` with your `larp` runtime folder and `<title-dir>\title.exe` with your Xbox Series X|S executable:
 
 ```powershell
 $env:LARP_FRAME_RATE="60"
 $env:LARP_EVEN_PACING="1"
+$env:LARP_PERF_OVERLAY="1"
+$env:LARP_TITLE_MEMORY="title"
 $env:LARP_FSR_PATH="<larp-dir>\bin\fsr"
 $env:LARP_DLSS_PATH="<larp-dir>\bin\dlss"
 $env:LARP_PIPELINE_HOLD="all"
 $env:LARP_COMPILE_ASYNC="1"
-$env:LARP_PIPELINE_WAIT_MS="1"
+$env:LARP_PIPELINE_WAIT_MS="4"
 $env:LARP_CACHE_DIR="<larp-dir>\cache"
 $env:LARP_DATA_DIR="<larp-dir>\data"
 $env:LARP_SHADER_REPLACE="<larp-dir>\bin\shader-replace"
@@ -195,16 +224,17 @@ These optimizations are **already enabled by default** in `larp-amd-enhanced` (n
 
 ### Build
 ```powershell
-cargo build --release -p larp
+cargo build --release -p larp -p larp-launcher
 ```
 
-The compiled executable is written to `target\release\larp.exe`.
+The compiled executables are written to `target\release\larp.exe` and `target\release\larp-launcher.exe`.
 
 ### Running Tests
 ```powershell
 cargo test -p larp-gpu --lib
 cargo test -p larp-hle --lib
 cargo test -p larp-shader --lib
+cargo test -p larp-launcher
 ```
 
 ---

@@ -186,6 +186,52 @@ pub fn install(title: Title, in_flight: fn(usize, usize) -> bool, budget: Option
 /// multiple of 64 KiB, as the title counts its use (a small page is
 /// refused where the use equals the budget). Only lower: one at or above
 /// the title's leaves the title's.
+/// Scales the title's `CATEGORIES` budgets when lowering the pool from `own_pool`
+/// to `new_pool`, protecting non-texture categories (`1..CATEGORIES`: vehicles,
+/// buildings, geometry, animations, map) at `>= 85%` of their title budgets while
+/// guaranteeing Category `0` keeps at least `45%` of `total_target` and staying
+/// within the uniform `total_target` envelope, 64 KiB aligned.
+pub(crate) fn scale_category_budgets(
+    own_pool: u64,
+    new_pool: u64,
+    own_cats: [u64; CATEGORIES],
+) -> [u64; CATEGORIES] {
+    if new_pool >= own_pool || own_pool == 0 {
+        return own_cats;
+    }
+    let mut uniform = [0u64; CATEGORIES];
+    for (dst, &src) in uniform.iter_mut().zip(&own_cats) {
+        *dst = ((u128::from(src) * u128::from(new_pool) / u128::from(own_pool)) as u64) & !0xFFFF;
+    }
+    let total_target: u64 = uniform.iter().copied().sum();
+
+    let mut desired = [0u64; CATEGORIES];
+    for i in 1..CATEGORIES {
+        let floor = ((u128::from(own_cats[i]) * 85 / 100) as u64) & !0xFFFF;
+        desired[i] = uniform[i].max(floor).min(own_cats[i] & !0xFFFF);
+    }
+    let non_tex_sum: u64 = desired[1..].iter().copied().sum();
+    let non_tex_cap = ((u128::from(total_target) * 55 / 100) as u64) & !0xFFFF;
+
+    let mut out = [0u64; CATEGORIES];
+    if non_tex_sum > non_tex_cap && non_tex_sum > 0 {
+        for i in 1..CATEGORIES {
+            out[i] = (((u128::from(desired[i]) * u128::from(non_tex_cap)) / u128::from(non_tex_sum))
+                as u64)
+                & !0xFFFF;
+        }
+    } else {
+        out[1..].copy_from_slice(&desired[1..]);
+    }
+
+    let final_non_tex_sum: u64 = out[1..].iter().copied().sum();
+    out[0] = total_target
+        .saturating_sub(final_non_tex_sum)
+        .min(own_cats[0])
+        & !0xFFFF;
+    out
+}
+
 fn lower_budget() {
     let asked = ASKED.load(Relaxed) & !0xFFFF;
     if asked == 0 {
@@ -202,17 +248,19 @@ fn lower_budget() {
         );
         return;
     }
+    let mut own_cats = [0u64; CATEGORIES];
+    for (i, c) in own_cats.iter_mut().enumerate() {
+        let at = (t.categories + i * 8) as *const u64;
+        // SAFETY: the title's ten budgets, eight bytes each, in its mapped image.
+        *c = unsafe { at.read_volatile() };
+    }
+    let new_cats = scale_category_budgets(own, asked, own_cats);
     let mut categories = [[0u64; 2]; CATEGORIES];
-    for (i, c) in categories.iter_mut().enumerate() {
+    for i in 0..CATEGORIES {
         let at = (t.categories + i * 8) as *mut u64;
-        // SAFETY: the title's ten budgets, eight bytes each, in its mapped
-        // image; its init thread is in the pager's init and nothing reads
-        // them before a hand-out.
-        unsafe {
-            c[0] = at.read_volatile();
-            c[1] = ((u128::from(c[0]) * u128::from(asked) / u128::from(own)) as u64) & !0xFFFF;
-            at.write_volatile(c[1]);
-        }
+        categories[i] = [own_cats[i], new_cats[i]];
+        // SAFETY: the title's ten budgets, eight bytes each, in its mapped image.
+        unsafe { at.write_volatile(new_cats[i]) };
     }
     // SAFETY: the title's pool budget, as above.
     unsafe { (t.budget as *mut u64).write_volatile(asked) };

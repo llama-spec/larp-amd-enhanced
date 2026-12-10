@@ -10,18 +10,18 @@
 use std::alloc::{Layout, alloc, dealloc};
 use std::collections::{BTreeMap, HashMap};
 use std::ffi::c_void;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicU32, AtomicUsize, Ordering};
 use std::sync::{Arc, LazyLock, Mutex, MutexGuard};
 
 use windows_sys::Win32::Foundation::{
     CloseHandle, ERROR_COMMITMENT_LIMIT, HANDLE, INVALID_HANDLE_VALUE,
 };
 use windows_sys::Win32::System::Memory::{
-    CreateFileMappingW, MEM_ADDRESS_REQUIREMENTS, MEM_COMMIT, MEM_EXTENDED_PARAMETER,
+    CreateFileMappingW, MEM_ADDRESS_REQUIREMENTS, MEM_COMMIT, MEM_EXTENDED_PARAMETER, MEM_FREE,
     MEM_PRESERVE_PLACEHOLDER, MEM_RELEASE, MEM_REPLACE_PLACEHOLDER, MEM_RESERVE,
     MEM_RESERVE_PLACEHOLDER, MEMORY_BASIC_INFORMATION, MEMORY_MAPPED_VIEW_ADDRESS, MapViewOfFile3,
-    MemExtendedParameterAddressRequirements, PAGE_NOACCESS, PAGE_READWRITE, SEC_COMMIT,
-    SEC_RESERVE, UnmapViewOfFile2, VirtualAlloc, VirtualAlloc2, VirtualFree, VirtualQueryEx,
+    MemExtendedParameterAddressRequirements, PAGE_NOACCESS, PAGE_READWRITE, SEC_RESERVE,
+    UnmapViewOfFile2, VirtualAlloc, VirtualAlloc2, VirtualFree, VirtualQuery, VirtualQueryEx,
 };
 use windows_sys::Win32::System::ProcessStatus::{
     K32GetPerformanceInfo, K32GetProcessMemoryInfo, PERFORMANCE_INFORMATION,
@@ -36,6 +36,165 @@ const MIB: usize = 1 << 20;
 
 /// Standard memory the title has handed to the system.
 static TRANSFERRED: AtomicUsize = AtomicUsize::new(0);
+
+// The title's own memory, for `XMemGetWorkingSetStatistics`: what it got
+// from this module, counted apart from the rest of the process (the
+// layer's own memory and the card's copies of title memory).
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct TitleReservation {
+    size: usize,
+    id: u64,
+}
+
+static RESERVATIONS: Mutex<BTreeMap<usize, TitleReservation>> = Mutex::new(BTreeMap::new());
+static NEXT_RESERVATION: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+fn reservations() -> MutexGuard<'static, BTreeMap<usize, TitleReservation>> {
+    RESERVATIONS.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+fn record_reservation(base: usize, size: usize) {
+    let id = NEXT_RESERVATION.fetch_add(1, Ordering::Relaxed);
+    reservations().insert(base, TitleReservation { size, id });
+}
+
+fn tracking() -> bool {
+    cfg!(test) || report_title_memory()
+}
+
+fn records(kind: u32) -> bool {
+    kind & MEM_RESERVE != 0 && kind & MEM_RESERVE_PLACEHOLDER == 0
+}
+
+static HEAP_BYTES: AtomicUsize = AtomicUsize::new(0);
+static PHYSICAL_BYTES: AtomicUsize = AtomicUsize::new(0);
+static PHYSICAL_PAGE_COUNT: AtomicU32 = AtomicU32::new(0);
+
+fn committed_private(reservations: &mut BTreeMap<usize, usize>) -> Option<usize> {
+    use windows_sys::Win32::System::Memory::MEM_PRIVATE;
+    let mut total = 0;
+    let mut complete = true;
+    reservations.retain(|&base, &mut size| {
+        let end = base.saturating_add(size);
+        let mut at = base;
+        let mut committed = 0;
+        while at < end {
+            let mut info = MEMORY_BASIC_INFORMATION::default();
+            // SAFETY: queries our own address space into `info`.
+            let known = unsafe {
+                VirtualQuery(at as *const c_void, &mut info, size_of::<MEMORY_BASIC_INFORMATION>())
+            } != 0;
+            if !known || info.RegionSize == 0 {
+                complete = false;
+                break;
+            }
+            if info.State == MEM_FREE || info.AllocationBase as usize != base {
+                return false;
+            }
+            let next = (info.BaseAddress as usize).saturating_add(info.RegionSize).min(end);
+            if next <= at {
+                break;
+            }
+            if info.State == MEM_COMMIT && info.Type == MEM_PRIVATE {
+                committed += next - at;
+            }
+            at = next;
+        }
+        total += committed;
+        true
+    });
+    complete.then_some(total)
+}
+
+fn release_reservation(base: usize, free: impl FnOnce() -> bool) -> bool {
+    let before = reservations().get(&base).copied();
+    let freed = free();
+    if freed && let Some(entry) = before {
+        let mut map = reservations();
+        if map.get(&base) == Some(&entry) {
+            map.remove(&base);
+        }
+    }
+    freed
+}
+
+extern "system" fn title_virtual_free(address: *mut c_void, size: usize, kind: u32) -> BOOL {
+    // SAFETY: the title's own arguments, to the host function of the same name.
+    let free = || unsafe { VirtualFree(address, size, kind) };
+    if kind & MEM_RELEASE == 0 {
+        return free();
+    }
+    let mut freed = 0;
+    release_reservation(address as usize, || {
+        freed = free();
+        freed != 0
+    });
+    freed
+}
+
+fn forget_walked_out(recorded: &[(usize, TitleReservation)], walked: &BTreeMap<usize, usize>) {
+    let mut live = reservations();
+    for (base, entry) in recorded {
+        if !walked.contains_key(base) && live.get(base) == Some(entry) {
+            live.remove(base);
+        }
+    }
+}
+
+fn title_used() -> Option<usize> {
+    use std::time::{Duration, Instant};
+    static LAST: Mutex<Option<(Instant, usize)>> = Mutex::new(None);
+    let mut last = LAST.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some((at, used)) = *last
+        && at.elapsed() < Duration::from_millis(250)
+    {
+        return Some(used);
+    }
+    let recorded: Vec<(usize, TitleReservation)> =
+        reservations().iter().map(|(&base, &entry)| (base, entry)).collect();
+    let mut walked: BTreeMap<usize, usize> =
+        recorded.iter().map(|&(base, entry)| (base, entry.size)).collect();
+    let private = committed_private(&mut walked);
+    if walked.len() < recorded.len() {
+        forget_walked_out(&recorded, &walked);
+    }
+    let private = private?;
+    let used =
+        private + HEAP_BYTES.load(Ordering::Relaxed) + PHYSICAL_BYTES.load(Ordering::Relaxed);
+    *last = Some((Instant::now(), used));
+    Some(used)
+}
+
+/// `LARP_TITLE_MEMORY=title`: tell the title its own memory as what it uses
+/// ([`title_used`]). Otherwise (`process`, the default) all the process has
+/// committed, as before.
+pub(crate) fn report_title_memory() -> bool {
+    static TITLE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *TITLE.get_or_init(|| {
+        let value = std::env::var("LARP_TITLE_MEMORY").ok();
+        let title = match value.as_deref().map(|v| v.trim().to_ascii_lowercase()).as_deref() {
+            None | Some("" | "process") => false,
+            Some("title") => true,
+            Some(_) => {
+                tracing::warn!(
+                    value = ?value,
+                    "LARP_TITLE_MEMORY is neither `title` nor `process`: taken as `process`"
+                );
+                false
+            }
+        };
+        tracing::info!(
+            title,
+            "title memory: what the title is told it uses (LARP_TITLE_MEMORY=title|process)"
+        );
+        title
+    })
+}
+
+fn told(own: Option<usize>, process: usize, title: bool) -> usize {
+    own.filter(|_| title).unwrap_or(process)
+}
 
 // Console additions to the host's flags.
 /// 2 MiB pages; the host reads this bit as large pages, which need a
@@ -253,6 +412,9 @@ pub extern "system" fn XMemVirtualAlloc(
     }
     if !at.is_null() {
         larp_gpu::regions::reserved(at as usize, size, asked_kind, flags, asked_protect, !base.is_null());
+        if tracking() && records(kind) {
+            record_reservation(at as usize, size);
+        }
     }
     if on_demand && !at.is_null() {
         larp_gpu::wcdemand::reserved(at as usize, size, protect);
@@ -451,6 +613,7 @@ pub extern "system" fn XMemAllocDefault(size: usize, attributes: u64) -> *mut c_
         user.sub(HEADER)
             .cast::<[usize; 2]>()
             .write([layout.size(), layout.align()]);
+        HEAP_BYTES.fetch_add(layout.size(), Ordering::Relaxed);
         user.cast()
     }
 }
@@ -464,11 +627,17 @@ pub extern "system" fn XMemFreeDefault(address: *mut c_void, attributes: u64) {
     // whole reservation, or a header-prefixed block.
     unsafe {
         if attributes & ALLOC_32BIT != 0 {
-            VirtualFree(address, 0, MEM_RELEASE);
+            let free = || VirtualFree(address, 0, MEM_RELEASE) != 0;
+            if tracking() {
+                release_reservation(address as usize, free);
+            } else {
+                free();
+            }
             return;
         }
         let user = address.cast::<u8>();
         let [size, align] = user.sub(HEADER).cast::<[usize; 2]>().read();
+        HEAP_BYTES.fetch_sub(size, Ordering::Relaxed);
         dealloc(
             user.sub(align),
             Layout::from_size_align_unchecked(size, align),
@@ -779,37 +948,20 @@ pub extern "system" fn XMemAllocatePhysicalPages(
     let Some(size) = n.checked_mul(PAGE).filter(|&s| s > 0) else {
         return 0;
     };
-    // A pagefile-backed section of `size` bytes, committed whole. Under
-    // Wine it is a sparse file, free until touched; on Windows it is
-    // charged to the commit limit at once, and the title asks for 6.1 GiB
-    // at a time, which a busy host may not have (errors 1450, 1455): then a
-    // reserved section, its pages committed when first mapped or written
-    // (`commit`).
-    let make = |kind| {
-        // SAFETY: plain section creation.
-        unsafe {
-            CreateFileMappingW(
-                INVALID_HANDLE_VALUE,
-                std::ptr::null(),
-                PAGE_READWRITE | kind,
-                (size as u64 >> 32) as u32,
-                size as u32,
-                std::ptr::null(),
-            )
-        }
+    // Always SEC_RESERVE: views are committed on map for ordinary sections, or
+    // on first touch for alias pool sections, avoiding charging multi-GiB
+    // sections against the host commit limit upfront.
+    // SAFETY: plain section creation.
+    let handle = unsafe {
+        CreateFileMappingW(
+            INVALID_HANDLE_VALUE,
+            std::ptr::null(),
+            PAGE_READWRITE | SEC_RESERVE,
+            (size as u64 >> 32) as u32,
+            size as u32,
+            std::ptr::null(),
+        )
     };
-    let pool = n == ALIAS_POOL_PAGES.load(std::sync::atomic::Ordering::Relaxed);
-    let mut handle = if pool { make(SEC_RESERVE) } else { make(SEC_COMMIT) };
-    let whole = !pool && !handle.is_null();
-    if !whole && !pool {
-        let error = std::io::Error::last_os_error();
-        tracing::warn!(
-            n,
-            %error,
-            "physical pages: a section could not be committed whole, made reserved with its pages committed as they are mapped"
-        );
-        handle = make(SEC_RESERVE);
-    }
     if handle.is_null() {
         let error = std::io::Error::last_os_error();
         tracing::warn!(n, %error, "XMemAllocatePhysicalPages: failed");
@@ -822,9 +974,12 @@ pub extern "system" fn XMemAllocatePhysicalPages(
         flags = format_args!("{flags:#x}"),
         "XMemAllocatePhysicalPages: allocated"
     );
-    // Every page of a section committed whole is committed.
-    let committed = (0..n.div_ceil(64)).map(|_| std::sync::atomic::AtomicU64::new(if whole { u64::MAX } else { 0 })).collect();
+    let pool = n == ALIAS_POOL_PAGES.load(std::sync::atomic::Ordering::Relaxed);
+    let committed = (0..n.div_ceil(64))
+        .map(|_| std::sync::atomic::AtomicU64::new(0))
+        .collect();
     let section = Arc::new(Section(handle, committed, size, Mutex::default(), pool));
+    PHYSICAL_BYTES.fetch_add(size, Ordering::Relaxed);
     let mut physical = physical();
     let first = physical.next_page;
     physical.next_page += n * FRAMES;
@@ -834,6 +989,7 @@ pub extern "system" fn XMemAllocatePhysicalPages(
         // SAFETY: the title passes room for `n` page numbers.
         unsafe { pages.add(index).write(number) };
     }
+    PHYSICAL_PAGE_COUNT.store(physical.pages.len() as u32, Ordering::Relaxed);
     1
 }
 
@@ -850,8 +1006,11 @@ pub extern "system" fn XMemFreePhysicalPages(n: usize, pages: *const usize) -> B
     let mut physical = physical();
     for i in 0..n {
         // SAFETY: the title passes `n` page numbers.
-        physical.pages.remove(&unsafe { *pages.add(i) });
+        if physical.pages.remove(&unsafe { *pages.add(i) }).is_some() {
+            PHYSICAL_BYTES.fetch_sub(PAGE, Ordering::Relaxed);
+        }
     }
+    PHYSICAL_PAGE_COUNT.store(physical.pages.len() as u32, Ordering::Relaxed);
     1
 }
 
@@ -1517,28 +1676,28 @@ pub extern "system" fn XMemGetWorkingSetStatistics(_which: u32, out: *mut Workin
     // SAFETY: our own process and a sized structure.
     unsafe { K32GetProcessMemoryInfo(GetCurrentProcess(), &mut counters, counters.cb) };
     let (gpu_optimal, standard) = larp_gpu::console::current().title_memory();
+    static ASKED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let asked = ASKED.fetch_add(1, Ordering::Relaxed);
+    let logged = asked.is_multiple_of(1024);
+    let title = report_title_memory();
+    let own = title.then(title_used).flatten();
+    let process = counters.PagefileUsage;
     let stats = WorkingSet {
         title_limit: gpu_optimal + standard - TRANSFERRED.load(Ordering::Relaxed),
-        title_used: counters.PagefileUsage,
+        title_used: told(own, process, title),
+        physical_pages: PHYSICAL_PAGE_COUNT.load(Ordering::Relaxed),
         gpu_optimal_limit: gpu_optimal,
         ..Default::default()
     };
-    // What the title is told, logged at the first asking and at every
-    // 1,024th: "used" is all the process has committed, the layer's own
-    // memory and the card's included (27 GB in one run's gameplay against a
-    // limit of 13.5 GB). A title that budgets its streaming from these two
-    // figures believes it is far over its limit.
-    // shortcut: the figure is not yet the title's own memory alone (its
-    // heaps and the pages it mapped); count those if this line shows the
-    // title asking.
-    static ASKED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-    let asked = ASKED.fetch_add(1, Ordering::Relaxed);
-    if asked.is_multiple_of(1024) {
-        tracing::debug!(
+    if logged {
+        tracing::info!(
             asked = asked + 1,
             which = _which,
             limit_mb = stats.title_limit >> 20,
-            used_mb = stats.title_used >> 20,
+            told_mb = stats.title_used >> 20,
+            title_mb = ?own.map(|own| own >> 20),
+            process_mb = process >> 20,
+            physical_pages = stats.physical_pages,
             "title memory: the title asked how much it uses"
         );
     }
@@ -1566,6 +1725,19 @@ pub extern "system" fn XMemTransferMemory(kind: u32, size: usize) -> BOOL {
             })
             .is_ok();
     moved.into()
+}
+
+/// The title's releases of memory, to forget its reservations as they go
+/// (see [`title_virtual_free`]).
+pub(crate) fn release_module() -> HleModule {
+    HleModule {
+        name: "xmem release",
+        dlls: &["kernel32.dll", "kernelbase.dll", "api-ms-win-core-memory-*"],
+        exports: vec![crate::HleExport {
+            name: "VirtualFree",
+            address: title_virtual_free as *const () as usize,
+        }],
+    }
 }
 
 pub(crate) fn module() -> HleModule {

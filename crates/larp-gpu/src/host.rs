@@ -189,6 +189,74 @@ fn keep_copy(number: u64, (lease, list): Small) {
         .push_back((number, Some(lease), list));
 }
 
+/// Maximum finished auxiliary lists retained idle per pool (`SMALL_LISTS` / `COPY_LISTS`).
+const MAX_IDLE_AUX_LISTS: usize = 8;
+
+/// Releases `held` shadows and allocator leases from finished `SMALL_LISTS` /
+/// `COPY_LISTS` entries immediately and trims excess finished lists past
+/// `keep_idle` so streaming bursts do not pin closed lists and 4 MiB loose
+/// windows indefinitely. Dropped outside pool locks so COM releases / resets
+/// do not contend under them.
+fn drain_finished_aux_lists(keep_idle: usize) {
+    let finished = FINISHED.load(Ordering::Acquire);
+    let mut dropped_leases = Vec::new();
+    let mut dropped_held = Vec::new();
+    let mut dropped_lists = Vec::new();
+
+    {
+        let mut pool = SMALL_LISTS.lock().unwrap_or_else(|e| e.into_inner());
+        let mut finished_count = 0usize;
+        for entry in pool.iter_mut() {
+            if entry.0 <= finished {
+                if let Some(lease) = entry.1.take() {
+                    dropped_leases.push(lease);
+                }
+                if !entry.3.is_empty() {
+                    dropped_held.push(std::mem::take(&mut entry.3));
+                }
+                finished_count += 1;
+            } else {
+                break;
+            }
+        }
+        while finished_count > keep_idle {
+            if let Some(entry) = pool.pop_front() {
+                dropped_lists.push(entry.2);
+            }
+            finished_count -= 1;
+        }
+    }
+
+    {
+        let mut pool = COPY_LISTS.lock().unwrap_or_else(|e| e.into_inner());
+        let mut finished_count = 0usize;
+        for entry in pool.iter_mut() {
+            if entry.0 <= finished {
+                if let Some(lease) = entry.1.take() {
+                    dropped_leases.push(lease);
+                }
+                finished_count += 1;
+            } else {
+                break;
+            }
+        }
+        while finished_count > keep_idle {
+            if let Some(entry) = pool.pop_front() {
+                dropped_lists.push(entry.2);
+            }
+            finished_count -= 1;
+        }
+    }
+
+    drop(dropped_leases);
+    drop(dropped_held);
+    drop(dropped_lists);
+}
+
+pub(crate) fn reclaim_idle_aux_lists() {
+    drain_finished_aux_lists(MAX_IDLE_AUX_LISTS);
+}
+
 /// Copies were sent to the copy queue ([`Host::copy_send`]) that its fence
 /// is not yet signalled behind: signalled where the next host submission's
 /// queue goes behind them ([`Host::behind_copies`]).
@@ -911,7 +979,18 @@ fn sweep() {
         return;
     }
     crate::pipeline::save_lists_soon();
+    reclaim_idle_aux_lists();
+    trim_spare();
+    let avail = available_physical_ram();
+    crate::allocators::trim_free(if avail.is_some_and(|a| a < (2 << 30)) {
+        8
+    } else if avail.is_some_and(|a| a < (4 << 30)) {
+        16
+    } else {
+        32
+    });
     crate::shadow::let_go_idle();
+    crate::rt::prune_live();
 }
 
 /// The number of the last submission finished (waited for, or landed).
@@ -3203,6 +3282,50 @@ impl<T> Spare<T> {
         self.kept.push((thing, size));
         None
     }
+
+    /// Evicts oldest kept chunks until total retained bytes fits within `max_bytes`,
+    /// returning each evicted chunk with its byte size.
+    fn trim_to(&mut self, max_bytes: u64) -> Vec<(T, u64)> {
+        let mut evicted = Vec::new();
+        while self.bytes > max_bytes && !self.kept.is_empty() {
+            let (thing, size) = self.kept.remove(0);
+            self.bytes = self.bytes.saturating_sub(size);
+            evicted.push((thing, size));
+        }
+        evicted
+    }
+}
+
+/// Evicts excess spare chunks from `spare` down to `max_bytes` and decrements
+/// live and spare scratch counters (`alive[1..=4]`) while returning the evicted
+/// chunks to drop outside the mutex lock.
+fn trim_spare_from<T>(
+    spare: &Mutex<Spare<T>>,
+    max_bytes: u64,
+    alive: &[std::sync::atomic::AtomicU64; 8],
+) -> Vec<(T, u64)> {
+    let mut guard = spare.lock().unwrap_or_else(|e| e.into_inner());
+    let evicted = guard.trim_to(max_bytes);
+    if !evicted.is_empty() {
+        let count = evicted.len() as u64;
+        let bytes: u64 = evicted.iter().map(|&(_, size)| size).sum();
+        alive[1].fetch_sub(count, Ordering::Relaxed);
+        alive[2].fetch_sub(bytes, Ordering::Relaxed);
+        alive[3].fetch_sub(count, Ordering::Relaxed);
+        alive[4].fetch_sub(bytes, Ordering::Relaxed);
+    }
+    evicted
+}
+
+/// Trims pooled scratch buffers in [`SPARE`] when physical RAM gets tight.
+fn trim_spare() {
+    let max_bytes = match available_physical_ram() {
+        Some(avail) if avail < (2 << 30) => 0,
+        Some(avail) if avail < (4 << 30) => 32 << 20,
+        _ => SPARE_MOST,
+    };
+    let evicted = trim_spare_from(&SPARE, max_bytes, &ALIVE);
+    drop(evicted);
 }
 
 /// Scratch chunks no list holds.
