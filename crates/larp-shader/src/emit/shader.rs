@@ -1142,6 +1142,9 @@ impl Shader {
         if kind == 0 && super::lower::defer_pixel_discards() {
             self.m.unify_pixel_discards();
         }
+        if super::join_edges() {
+            self.m.skip_empty_edges();
+        }
         // dxil-spirv's structurizer (vkd3d-proton v3.1-83 and later) takes
         // the module as the lowering made it, once every loop has one latch.
         self.m.single_latches();

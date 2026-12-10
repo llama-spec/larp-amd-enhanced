@@ -571,6 +571,76 @@ impl Module {
         self.unify_latches();
     }
 
+    fn successors(&self, b: usize) -> Vec<usize> {
+        match self.blocks[b].term {
+            Some(Term::Br(x)) => vec![x],
+            Some(Term::CondBr(_, x, y)) => vec![x, y],
+            _ => Vec::new(),
+        }
+    }
+
+    /// `LARP_JOIN_EDGES` (on by default on AMD Windows hosts, `super::join_edges`): a block with
+    /// no phi and no instruction that only jumps on is left out: the block before it goes
+    /// straight on and the target's phis name that block. Exact: no instruction moves.
+    pub fn skip_empty_edges(&mut self) {
+        let n = self.blocks.len();
+        let reached = {
+            let mut seen = vec![false; n];
+            let mut stack = Vec::new();
+            if n > 0 {
+                seen[0] = true;
+                stack.push(0usize);
+            }
+            while let Some(b) = stack.pop() {
+                for &s in self.successors(b).iter() {
+                    if !seen[s] {
+                        seen[s] = true;
+                        stack.push(s);
+                    }
+                }
+            }
+            seen
+        };
+        let mut preds: Vec<Vec<usize>> = vec![Vec::new(); n];
+        for b in (0..n).filter(|&b| reached[b]) {
+            for &s in self.successors(b).iter() {
+                preds[s].push(b);
+            }
+        }
+        for t in 1..n {
+            if !reached[t] || !self.blocks[t].phis.is_empty() || !self.blocks[t].body.is_empty() {
+                continue;
+            }
+            let Some(Term::Br(target)) = self.blocks[t].term else {
+                continue;
+            };
+            let [p] = preds[t][..] else { continue };
+            if target == t || p == t || self.successors(p).contains(&target) {
+                continue;
+            }
+            let to = |x: usize| if x == t { target } else { x };
+            self.blocks[p].term = match self.blocks[p].term {
+                Some(Term::Br(x)) => Some(Term::Br(to(x))),
+                Some(Term::CondBr(c, x, y)) => Some(Term::CondBr(c, to(x), to(y))),
+                other => other,
+            };
+            for &id in &self.blocks[target].phis {
+                if let Op::Phi(incoming) = &mut self.insts[id as usize].op {
+                    for (_, from) in incoming.iter_mut() {
+                        if *from == t {
+                            *from = p;
+                        }
+                    }
+                }
+            }
+            preds[t].clear();
+            if let Some(k) = preds[target].iter().position(|&q| q == t) {
+                preds[target][k] = p;
+            }
+            self.blocks[t].term = Some(Term::Ret);
+        }
+    }
+
     /// Defers `dx.op.discard` calls in reachable `Term::Ret` blocks into a
     /// single unified exit block with a `phi i1` condition when a pixel shader
     /// has two or more reachable returns. Avoids an AMD RDNA 2 `amdxc64.dll`

@@ -108,6 +108,8 @@ pub(crate) struct Shadow {
     /// ([`Shadow::owned`]). `buffer` is in the card's memory and the only
     /// holder of the bytes; `data` is null and nothing is copied either way.
     owned: bool,
+    /// Placed slab accounting (`crate::ownedslab`) held until this copy drops.
+    _slab: Option<crate::ownedslab::Placed>,
     /// Of such a copy: a buffer of the write-combined heap the GPU owns from
     /// its creation to its release (`crate::wcheap`), not the alias pool.
     taken: bool,
@@ -1947,6 +1949,7 @@ impl Shadow {
             window: false,
             mapped: false,
             owned: false,
+            _slab: None,
             taken: false,
             pieces: false,
             fed: false,
@@ -1999,6 +2002,15 @@ impl Shadow {
             }
             buffer
         });
+        let mut slab = None;
+        let pooled = pooled.or_else(|| {
+            let (heap, offset, placed) = crate::ownedslab::place(size)?;
+            let buffer = host()?
+                .uav_buffer_from(&heap, offset, size)
+                .filter(|buffer| crate::poolheap::hold(buffer, &heap))?;
+            slab = Some(placed);
+            Some(buffer)
+        });
         let buffer = match pooled {
             Some(buffer) => buffer,
             None => host()?.uav_buffer(crate::hostmem::Pool::Copies, size)?,
@@ -2010,6 +2022,7 @@ impl Shadow {
         *shadow.watched.get_mut() = NOT_WATCHED;
         shadow.window = window;
         shadow.owned = true;
+        shadow._slab = slab;
         shadow.taken = !window && crate::regions::in_taken(start as usize, len as usize);
         OWNED_LIVE[0].fetch_add(1, Ordering::Relaxed);
         OWNED_LIVE[1].fetch_add(size, Ordering::Relaxed);

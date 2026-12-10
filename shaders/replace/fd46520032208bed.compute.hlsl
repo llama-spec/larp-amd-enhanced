@@ -5,7 +5,7 @@
 //   - cbuffer UserData : register(b0, space0) (8 dwords = 32 bytes; ud[1].x = table0, ud[1].y = table1)
 //   - SamplerState s0 : register(s0)
 //   - ByteAddressBuffer t252, t253 : space1
-//   - NumThreads = (64, 1, 1), WaveSize = 64
+//   - NumThreads = (64, 1, 1), WaveSize = 32 (no wave ops; native RDNA Wave32)
 
 cbuffer UserData : register(b0, space0)
 {
@@ -16,7 +16,10 @@ SamplerState s0 : register(s0);
 ByteAddressBuffer g_tables : register(t252, space1);
 ByteAddressBuffer g_shifts : register(t253, space1);
 
-groupshared uint g_lds[2048];
+// Padded stride 33 (32 bins + 1 pad) eliminates 32-way LDS bank conflicts
+// during per-thread zeroing, accumulation, and bin reduction.
+static const uint LDS_STRIDE = 33u;
+groupshared uint g_lds[64u * LDS_STRIDE];
 
 uint table_word(uint table_base, uint offset)
 {
@@ -54,14 +57,14 @@ RWTexture3D<float4> open_rwtex3d(uint word)
     return ResourceDescriptorHeap[min(word, 999999u)];
 }
 
-[WaveSize(64)]
+[WaveSize(32)]
 [numthreads(64, 1, 1)]
 void main(uint3 gid : SV_GroupID, uint tid : SV_GroupIndex)
 {
     const uint tx = tid & 7u;
     const uint ty = (tid >> 3) & 7u;
     const uint lds_slot = ty + (tx << 3);
-    const uint lds_base = lds_slot << 5;
+    const uint lds_base = lds_slot * LDS_STRIDE;
 
     [unroll]
     for (uint i = 0u; i < 32u; ++i)
@@ -236,7 +239,7 @@ void main(uint3 gid : SV_GroupID, uint tid : SV_GroupIndex)
         [unroll]
         for (uint s = 0u; s < 64u; ++s)
         {
-            const uint packed = g_lds[(s << 5) + bin];
+            const uint packed = g_lds[s * LDS_STRIDE + bin];
             sum_lo_u += packed & 0xFFFFu;
             sum_hi_u += packed >> 16;
         }

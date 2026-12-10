@@ -178,6 +178,57 @@ pub fn loop_report() -> bool {
     })
 }
 
+/// Whether this process runs under Wine (`ntdll.dll` exports `wine_get_version`).
+fn on_wine() -> bool {
+    static WINE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *WINE.get_or_init(|| {
+        #[cfg(windows)]
+        {
+            use windows_sys::Win32::System::LibraryLoader::{GetModuleHandleA, GetProcAddress};
+            // SAFETY: plain lookups in ntdll, always loaded.
+            unsafe {
+                let ntdll = GetModuleHandleA(c"ntdll.dll".as_ptr().cast());
+                !ntdll.is_null() && GetProcAddress(ntdll, c"wine_get_version".as_ptr().cast()).is_some()
+            }
+        }
+        #[cfg(not(windows))]
+        {
+            false
+        }
+    })
+}
+
+/// Parse an optional boolean env var (`1`/`0`/`on`/`off`/`true`/`false`).
+fn parse_bool_env(name: &str) -> Option<bool> {
+    let raw = std::env::var(name).ok()?;
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "1" | "on" | "true" | "yes" => Some(true),
+        "0" | "off" | "false" | "no" => Some(false),
+        _ => None,
+    }
+}
+
+/// `LARP_LOOP_EXIT`: a loop whose back edge is a latch block of its own meets its iteration
+/// limit in the predecessor branch and leaves through the loop's own exit instead of emitting
+/// a per-latch `abort_block` return inside the loop, reducing AMD VGPR pressure (on by default
+/// on AMD Windows hosts; `0|1` overrides).
+pub fn loop_exit() -> bool {
+    static ASKED: std::sync::OnceLock<Option<bool>> = std::sync::OnceLock::new();
+    ASKED
+        .get_or_init(|| parse_bool_env("LARP_LOOP_EXIT"))
+        .unwrap_or_else(|| lower::host_is_amd() && !on_wine())
+}
+
+/// `LARP_JOIN_EDGES`: empty edge blocks are left out of the DXIL module
+/// ([`bitcode::Module::skip_empty_edges`]), cutting AMD VGPR pressure on multi-exit loops
+/// (on by default on AMD Windows hosts; `0|1` overrides).
+pub fn join_edges() -> bool {
+    static ASKED: std::sync::OnceLock<Option<bool>> = std::sync::OnceLock::new();
+    ASKED
+        .get_or_init(|| parse_bool_env("LARP_JOIN_EDGES"))
+        .unwrap_or_else(|| lower::host_is_amd() && !on_wine())
+}
+
 /// The clean-up passes that run over a translated program before it is
 /// written (`bitcode::opt`): a set of that module's pass bits. Every pass
 /// is exact, so the switch is for telling a translator fault from a
