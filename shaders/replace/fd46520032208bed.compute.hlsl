@@ -5,7 +5,7 @@
 //   - cbuffer UserData : register(b0, space0) (8 dwords = 32 bytes; ud[1].x = table0, ud[1].y = table1)
 //   - SamplerState s0 : register(s0)
 //   - ByteAddressBuffer t252, t253 : space1
-//   - NumThreads = (64, 1, 1), WaveSize = 32 (no wave ops; native RDNA Wave32)
+//   - NumThreads = (64, 1, 1); native Wave64 on RDNA (1 wave/group) with Wave32 fallback
 
 cbuffer UserData : register(b0, space0)
 {
@@ -16,10 +16,12 @@ SamplerState s0 : register(s0);
 ByteAddressBuffer g_tables : register(t252, space1);
 ByteAddressBuffer g_shifts : register(t253, space1);
 
-// Padded stride 33 (32 bins + 1 pad) eliminates 32-way LDS bank conflicts
-// during per-thread zeroing, accumulation, and bin reduction.
-static const uint LDS_STRIDE = 33u;
-groupshared uint g_lds[64u * LDS_STRIDE];
+// Compact 32-bin shared histogram (256 bytes total vs 8,448 bytes per-thread
+// LDS): 33x smaller LDS footprint for full RDNA WGP occupancy, single-step
+// zeroing, and zero final reduction loop. Max sum per bin over a 64x64 tile
+// is 4096 * 512 = 2,097,152 (21 bits), well within 32-bit uint.
+groupshared uint g_bin_lo[32];
+groupshared uint g_bin_hi[32];
 
 uint table_word(uint table_base, uint offset)
 {
@@ -57,26 +59,28 @@ RWTexture3D<float4> open_rwtex3d(uint word)
     return ResourceDescriptorHeap[min(word, 999999u)];
 }
 
-[WaveSize(32)]
 [numthreads(64, 1, 1)]
 void main(uint3 gid : SV_GroupID, uint tid : SV_GroupIndex)
 {
     const uint tx = tid & 7u;
     const uint ty = (tid >> 3) & 7u;
-    const uint lds_slot = ty + (tx << 3);
-    const uint lds_base = lds_slot * LDS_STRIDE;
 
-    [unroll]
-    for (uint i = 0u; i < 32u; ++i)
+    if (tid < 32u)
     {
-        g_lds[lds_base + i] = 0u;
+        g_bin_lo[tid] = 0u;
+        g_bin_hi[tid] = 0u;
     }
+    GroupMemoryBarrierWithGroupSync();
 
     const uint table0 = ud[1].x;
     const uint table1 = ud[1].y;
 
+    // Vectorized table1 slot load: offsets 0, 32, 64, 96 are 4 contiguous dwords in t252.
+    const uint4 t1_0_96 = g_tables.Load4(min((table1 >> 5) << 2, 2147483584u));
+    const uint t1_128 = table_word(table1, 128u);
+
     // Hoisted exposure metadata texture loads (constant across all 64 pixels).
-    Texture2D<float4> tex_exp = open_tex2d(table_word(table1, 0u));
+    Texture2D<float4> tex_exp = open_tex2d(t1_0_96.x);
     const float4 exp4 = tex_exp.Load(int3(4, 0, 0));
     const float3 tex2 = tex_exp.Load(int3(2, 0, 0)).xyz;
     const float3 tex3 = tex_exp.Load(int3(3, 0, 0)).xyz;
@@ -91,7 +95,7 @@ void main(uint3 gid : SV_GroupID, uint tid : SV_GroupIndex)
     // Hoisted CBV parameters (16 float4s at table1 + 128).
     ByteAddressBuffer cb;
     uint cb_base;
-    open_cbv(table_word(table1, 128u), cb, cb_base);
+    open_cbv(t1_128, cb, cb_base);
     const float4 c0  = load_cbv4(cb, cb_base, 0u);
     const float4 c1  = load_cbv4(cb, cb_base, 16u);
     const float4 c2  = load_cbv4(cb, cb_base, 32u);
@@ -123,8 +127,8 @@ void main(uint3 gid : SV_GroupID, uint tid : SV_GroupIndex)
     const float exposure_scale = asfloat(raw_scale.Load(min(raw_scale_base, 2147483584u)));
 
     // Hoisted scene & optional blend textures.
-    Texture2D<float4> tex_scene = open_tex2d(table_word(table1, 32u));
-    Texture2D<float4> tex_blend = open_tex2d(table_word(table1, 64u));
+    Texture2D<float4> tex_scene = open_tex2d(t1_0_96.y);
+    Texture2D<float4> tex_blend = open_tex2d(t1_0_96.z);
 
     // Hoisted color-gradient control points (all loop-invariant!).
     const float floor_v = c14.x;
@@ -148,6 +152,25 @@ void main(uint3 gid : SV_GroupID, uint tid : SV_GroupIndex)
     const float3 lum_w = float3(0.2125f, 0.7154f, 0.0721f);
     const float vig_k = asfloat(0x3F7F8034u); // 0.99805f
 
+    // Precompute the 8 X-column UVs and horizontal color gradients once per
+    // thread instead of recomputing them 8 times inside the dy loop.
+    float u_arr[8];
+    float3 grad_x_arr[8];
+    [unroll]
+    for (uint ix = 0u; ix < 8u; ++ix)
+    {
+        const uint px = tile_x + (ix << 3);
+        const float fx = float(px) + 0.5f;
+        const float u = inv_w * fx;
+        const float u_hi = saturate(mad(inv_w, fx, -c11.x));
+        const float t_x0 = saturate(c10.x + saturate(c12.z * u));
+        const float t_x1 = saturate(saturate(c12.y * u_hi) - c12.x);
+        const float3 vx_a = mad(vx_d0, t_x0, vx_lo);
+        const float3 vx_b = mad(vx_d1, t_x1, vx_mid);
+        u_arr[ix] = u;
+        grad_x_arr[ix] = mad(vx_b - vx_a, u, vx_a);
+    }
+
     for (uint dy = 0u; dy < 64u; dy += 8u)
     {
         const uint py = tile_y + dy;
@@ -165,21 +188,15 @@ void main(uint3 gid : SV_GroupID, uint tid : SV_GroupIndex)
         const float3 vy_b = mad(vy_d1, t_y1, vy_mid);
         const float3 grad_y = mad(vy_b - vy_a, v, vy_a);
 
-        for (uint dx = 0u; dx < 64u; dx += 8u)
+        for (uint ix = 0u; ix < 8u; ++ix)
         {
-            const uint px = tile_x + dx;
+            const uint px = tile_x + (ix << 3);
             if (px >= width)
             {
-                continue;
+                break;
             }
-            const float fx = float(px) + 0.5f;
-            const float u = inv_w * fx;
-            const float u_hi = saturate(mad(inv_w, fx, -c11.x));
-            const float t_x0 = saturate(c10.x + saturate(c12.z * u));
-            const float t_x1 = saturate(saturate(c12.y * u_hi) - c12.x);
-            const float3 vx_a = mad(vx_d0, t_x0, vx_lo);
-            const float3 vx_b = mad(vx_d1, t_x1, vx_mid);
-            const float3 grad_x = mad(vx_b - vx_a, u, vx_a);
+            const float u = u_arr[ix];
+            const float3 grad_x = grad_x_arr[ix];
 
             float3 rgb = tex_scene.SampleLevel(s0, float2(u, v), 0.0f).rgb * grad_y * grad_x;
 
@@ -222,32 +239,60 @@ void main(uint3 gid : SV_GroupID, uint tid : SV_GroupIndex)
             const float w1 = frac_b;
             const float val_512 = 512.0f * norm_log;
 
-            const uint pack0 = ((uint)(val_512 * w0) << 16) | ((uint)(512.0f * w0) & 0xFFFFu);
-            const uint pack1 = ((uint)(val_512 * w1) << 16) | ((uint)(512.0f * w1) & 0xFFFFu);
-            g_lds[lds_base + bin0] += pack0;
-            g_lds[lds_base + bin1] += pack1;
+            const uint w0_u = (uint)(512.0f * w0) & 0xFFFFu;
+            const uint hi0_u = (uint)(val_512 * w0);
+            const uint w1_u = (uint)(512.0f * w1) & 0xFFFFu;
+            const uint hi1_u = (uint)(val_512 * w1);
+
+            // Fast path for coherent tiles (sky, water, road, walls): when all
+            // active lanes in the wave hit the same bin0 (and hence same bin1),
+            // wave-sum into 1 atomic per bin instead of 64 serialized conflicts.
+            if (WaveActiveAllEqual(bin0))
+            {
+                const uint sw0 = WaveActiveSum(w0_u);
+                const uint sh0 = WaveActiveSum(hi0_u);
+                const uint sw1 = WaveActiveSum(w1_u);
+                const uint sh1 = WaveActiveSum(hi1_u);
+                if (WaveIsFirstLane())
+                {
+                    if (sw0 != 0u) InterlockedAdd(g_bin_lo[bin0], sw0);
+                    if (sh0 != 0u) InterlockedAdd(g_bin_hi[bin0], sh0);
+                    if (sw1 != 0u) InterlockedAdd(g_bin_lo[bin1], sw1);
+                    if (sh1 != 0u) InterlockedAdd(g_bin_hi[bin1], sh1);
+                }
+            }
+            else
+            {
+                if (w0_u != 0u)
+                {
+                    InterlockedAdd(g_bin_lo[bin0], w0_u);
+                }
+                if (hi0_u != 0u)
+                {
+                    InterlockedAdd(g_bin_hi[bin0], hi0_u);
+                }
+                if (w1_u != 0u)
+                {
+                    InterlockedAdd(g_bin_lo[bin1], w1_u);
+                }
+                if (hi1_u != 0u)
+                {
+                    InterlockedAdd(g_bin_hi[bin1], hi1_u);
+                }
+            }
         }
     }
 
     GroupMemoryBarrierWithGroupSync();
 
-    const uint bin = (ty << 3) + tx;
-    if (bin < 32u)
+    if (tid < 32u)
     {
-        uint sum_lo_u = 0u;
-        uint sum_hi_u = 0u;
-        [unroll]
-        for (uint s = 0u; s < 64u; ++s)
-        {
-            const uint packed = g_lds[s * LDS_STRIDE + bin];
-            sum_lo_u += packed & 0xFFFFu;
-            sum_hi_u += packed >> 16;
-        }
-        const float sum_weight = float(sum_lo_u) * (1.0f / 512.0f);
-        const float sum_hi = float(sum_hi_u) * (1.0f / 512.0f);
+        const uint bin = tid;
+        const float sum_weight = float(g_bin_lo[bin]) * (1.0f / 512.0f);
+        const float sum_hi = float(g_bin_hi[bin]) * (1.0f / 512.0f);
         const float sum_log = mad(sum_weight, log_min, sum_hi * log_range);
 
-        RWTexture3D<float4> out_hist = open_rwtex3d(table_word(table1, 96u));
+        RWTexture3D<float4> out_hist = open_rwtex3d(t1_0_96.w);
         out_hist[uint3(gid.x, gid.y, bin)] = float4(sum_log, sum_weight, sum_log, sum_log);
     }
 }

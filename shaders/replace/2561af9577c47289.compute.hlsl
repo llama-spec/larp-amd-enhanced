@@ -200,42 +200,51 @@ void comp_main()
         uint tl_255_1216 = table_lists.Load((((_255 + 1216u) >> 5u) << 2u));
         uint tl_255_1536 = table_lists.Load((((_255 + 1536u) >> 5u) << 2u));
         uint tl_255_1696 = table_lists.Load((((_255 + 1696u) >> 5u) << 2u));
-        uint tl_255_1920 = table_lists.Load((((_255 + 1920u) >> 5u) << 2u));
-        uint tl_255_1952 = table_lists.Load((((_255 + 1952u) >> 5u) << 2u));
+        uint2 tl_255_1920_1952 = table_lists.Load2((((_255 + 1920u) >> 5u) << 2u));
+        uint tl_255_1920 = tl_255_1920_1952.x;
+        uint tl_255_1952 = tl_255_1920_1952.y;
         uint tl_255_2016 = table_lists.Load((((_255 + 2016u) >> 5u) << 2u));
         uint tl_255_2496 = table_lists.Load((((_255 + 2496u) >> 5u) << 2u));
         uint tl_255_3200 = table_lists.Load((((_255 + 3200u) >> 5u) << 2u));
-        uint tl_255_3456 = table_lists.Load((((_255 + 3456u) >> 5u) << 2u));
-        uint tl_255_3488 = table_lists.Load((((_255 + 3488u) >> 5u) << 2u));
+        uint2 tl_255_3456_3488 = table_lists.Load2((((_255 + 3456u) >> 5u) << 2u));
+        uint tl_255_3456 = tl_255_3456_3488.x;
+        uint tl_255_3488 = tl_255_3456_3488.y;
         uint tl_255_3808 = table_lists.Load((((_255 + 3808u) >> 5u) << 2u));
         uint tl_255_4128 = table_lists.Load((((_255 + 4128u) >> 5u) << 2u));
         uint tl_255_5024 = table_lists.Load((((_255 + 5024u) >> 5u) << 2u));
         uint tl_255_5184 = table_lists.Load((((_255 + 5184u) >> 5u) << 2u));
-        uint tl_255_5472 = table_lists.Load((((_255 + 5472u) >> 5u) << 2u));
-        uint tl_255_5504 = table_lists.Load((((_255 + 5504u) >> 5u) << 2u));
+        uint2 tl_255_5472_5504 = table_lists.Load2((((_255 + 5472u) >> 5u) << 2u));
+        uint tl_255_5472 = tl_255_5472_5504.x;
+        uint tl_255_5504 = tl_255_5472_5504.y;
         uint tl_255_5952 = table_lists.Load((((_255 + 5952u) >> 5u) << 2u));
         uint tl_255_6304 = table_lists.Load((((_255 + 6304u) >> 5u) << 2u));
         uint tl_255_6784 = table_lists.Load((((_255 + 6784u) >> 5u) << 2u));
         uint tl_255_6944 = table_lists.Load((((_255 + 6944u) >> 5u) << 2u));
         uint tl_255_8096 = table_lists.Load((((_255 + 8096u) >> 5u) << 2u));
         uint tl_255_8224 = table_lists.Load((((_255 + 8224u) >> 5u) << 2u));
-        uint tl_97_0 = table_lists.Load(((_97 >> 5u) << 2u));
-        uint tl_97_32 = table_lists.Load((((_97 + 32u) >> 5u) << 2u));
-        uint tl_97_64 = table_lists.Load((((_97 + 64u) >> 5u) << 2u));
-        uint tl_97_96 = table_lists.Load((((_97 + 96u) >> 5u) << 2u));
-        uint tl_97_128 = table_lists.Load((((_97 + 128u) >> 5u) << 2u));
-        uint tl_97_160 = table_lists.Load((((_97 + 160u) >> 5u) << 2u));
-        uint tl_97_192 = table_lists.Load((((_97 + 192u) >> 5u) << 2u));
-        uint tl_97_256 = table_lists.Load((((_97 + 256u) >> 5u) << 2u));
-        uint tl_97_288 = table_lists.Load((((_97 + 288u) >> 5u) << 2u));
-        uint tl_97_320 = table_lists.Load((((_97 + 320u) >> 5u) << 2u));
-        uint tl_97_352 = table_lists.Load((((_97 + 352u) >> 5u) << 2u));
-        uint tl_97_384 = table_lists.Load((((_97 + 384u) >> 5u) << 2u));
-        uint tl_97_416 = table_lists.Load((((_97 + 416u) >> 5u) << 2u));
-        uint tl_97_480 = table_lists.Load((((_97 + 480u) >> 5u) << 2u));
-        uint tl_97_512 = table_lists.Load((((_97 + 512u) >> 5u) << 2u));
-        uint tl_97_576 = table_lists.Load((((_97 + 576u) >> 5u) << 2u));
-        uint tl_97_608 = table_lists.Load((((_97 + 608u) >> 5u) << 2u));
+        uint4 tl_97_0_96 = table_lists.Load4(((_97 >> 5u) << 2u));
+        uint tl_97_0 = tl_97_0_96.x;
+        uint tl_97_32 = tl_97_0_96.y;
+        uint tl_97_64 = tl_97_0_96.z;
+        uint tl_97_96 = tl_97_0_96.w;
+        uint3 tl_97_128_192 = table_lists.Load3((((_97 + 128u) >> 5u) << 2u));
+        uint tl_97_128 = tl_97_128_192.x;
+        uint tl_97_160 = tl_97_128_192.y;
+        uint tl_97_192 = tl_97_128_192.z;
+        uint4 tl_97_256_352 = table_lists.Load4((((_97 + 256u) >> 5u) << 2u));
+        uint tl_97_256 = tl_97_256_352.x;
+        uint tl_97_288 = tl_97_256_352.y;
+        uint tl_97_320 = tl_97_256_352.z;
+        uint tl_97_352 = tl_97_256_352.w;
+        uint2 tl_97_384_416 = table_lists.Load2((((_97 + 384u) >> 5u) << 2u));
+        uint tl_97_384 = tl_97_384_416.x;
+        uint tl_97_416 = tl_97_384_416.y;
+        uint2 tl_97_480_512 = table_lists.Load2((((_97 + 480u) >> 5u) << 2u));
+        uint tl_97_480 = tl_97_480_512.x;
+        uint tl_97_512 = tl_97_480_512.y;
+        uint2 tl_97_576_608 = table_lists.Load2((((_97 + 576u) >> 5u) << 2u));
+        uint tl_97_576 = tl_97_576_608.x;
+        uint tl_97_608 = tl_97_576_608.y;
         uint vs_255_0 = view_shifts.Load(min(tl_255_0, 2097151u) << 2u);
         uint vs_255_1216 = view_shifts.Load(min(tl_255_1216, 2097151u) << 2u);
         uint vs_255_1536 = view_shifts.Load(min(tl_255_1536, 2097151u) << 2u);
@@ -280,10 +289,20 @@ void comp_main()
             _372 = asuint(asfloat(heap_ByteAddressBuffer(_342).Load<uint>((min(((_353 < _352) ? _327 : _353), 2147483584u) >> 2u) * 4 + 0)));
         }
         bool _373 = _372 > _297;
-        meet[MEET_1CC + _280] = uint(WaveActiveAnyTrue(!(!_373)));
-        GroupMemoryBarrierWithGroupSync();
-        uint _378 = meet[MEET_1CC];
-        uint _379 = meet[MEET_1CC + 1u];
+        uint _378;
+        uint _379;
+        if (WaveGetLaneCount() == 64u)
+        {
+            _378 = uint(WaveActiveAnyTrue(!(!_373)));
+            _379 = 0u;
+        }
+        else
+        {
+            if (WaveIsFirstLane()) meet[MEET_1CC + _280] = uint(WaveActiveAnyTrue(!(!_373)));
+            GroupMemoryBarrierWithGroupSync();
+            _378 = meet[MEET_1CC];
+            _379 = meet[MEET_1CC + 1u];
+        }
         if (!((_378 | _379) == 0u))
         {
             uint _390 = asuint(asfloat(uint4(_151, _151, _151, heap_ByteAddressBuffer(_120).Load<uint>(((min(_119, 2147483584u) >> 2u) + 3u) * 4 + 0))).w);
@@ -316,10 +335,20 @@ void comp_main()
             uint _479 = _373 ? ((_472 >> 24u) & 31u) : _316;
             bool _480 = 0u == _475;
             bool _481 = 6u < _479;
-            meet[MEET_24C + _280] = uint(WaveActiveAnyTrue(!(_373 ? (_480 || _481) : true)));
-            GroupMemoryBarrierWithGroupSync();
-            uint _488 = meet[MEET_24C];
-            uint _489 = meet[MEET_24C + 1u];
+            uint _488;
+            uint _489;
+            if (WaveGetLaneCount() == 64u)
+            {
+                _488 = uint(WaveActiveAnyTrue(!(_373 ? (_480 || _481) : true)));
+                _489 = 0u;
+            }
+            else
+            {
+                if (WaveIsFirstLane()) meet[MEET_24C + _280] = uint(WaveActiveAnyTrue(!(_373 ? (_480 || _481) : true)));
+                GroupMemoryBarrierWithGroupSync();
+                _488 = meet[MEET_24C];
+                _489 = meet[MEET_24C + 1u];
+            }
             if (!((_488 | _489) == 0u))
             {
                 bool _495 = _373 && (_480 ? false : (!_481));
@@ -345,10 +374,20 @@ void comp_main()
                 uint _584 = _495 ? asuint(_581) : _475;
                 uint _586 = _495 ? (_577 >> 8u) : _314;
                 bool _603 = _373 ? (_480 || (_481 || (_527 || _531))) : true;
-                meet[MEET_33C + _280] = uint(WaveActiveAnyTrue(!_603));
-                GroupMemoryBarrierWithGroupSync();
-                uint _607 = meet[MEET_33C];
-                uint _608 = meet[MEET_33C + 1u];
+                uint _607;
+                uint _608;
+                if (WaveGetLaneCount() == 64u)
+                {
+                    _607 = uint(WaveActiveAnyTrue(!_603));
+                    _608 = 0u;
+                }
+                else
+                {
+                    if (WaveIsFirstLane()) meet[MEET_33C + _280] = uint(WaveActiveAnyTrue(!_603));
+                    GroupMemoryBarrierWithGroupSync();
+                    _607 = meet[MEET_33C];
+                    _608 = meet[MEET_33C + 1u];
+                }
                 if (!((_607 | _608) == 0u))
                 {
                     bool _615 = _373 && (_480 ? false : (_481 ? false : (_527 ? false : (!_531))));
@@ -2559,10 +2598,20 @@ void comp_main()
                     uint _3648 = _615 ? 0u : _3219;
                     uint _3649 = _615 ? 0u : _3218;
                     uint _3650 = _615 ? 0u : _3217;
-                    meet[MEET_13B4 + _280] = uint(WaveActiveAnyTrue(!_3323));
-                    GroupMemoryBarrierWithGroupSync();
-                    uint _3654 = meet[MEET_13B4];
-                    uint _3655 = meet[MEET_13B4 + 1u];
+                    uint _3654;
+                    uint _3655;
+                    if (WaveGetLaneCount() == 64u)
+                    {
+                        _3654 = uint(WaveActiveAnyTrue(!_3323));
+                        _3655 = 0u;
+                    }
+                    else
+                    {
+                        if (WaveIsFirstLane()) meet[MEET_13B4 + _280] = uint(WaveActiveAnyTrue(!_3323));
+                        GroupMemoryBarrierWithGroupSync();
+                        _3654 = meet[MEET_13B4];
+                        _3655 = meet[MEET_13B4 + 1u];
+                    }
                     uint _18702;
                     uint _18703;
                     uint _18704;
@@ -5270,10 +5319,20 @@ void comp_main()
                         float _10560 = asfloat(_8425);
                         float _10561 = asfloat(_10559);
                         bool _10562 = _10560 <= _10561;
-                        meet[MEET_352C + _280] = uint(WaveActiveAnyTrue(!(_373 ? (_480 || (_481 || (_527 || (_531 || (_3294 || (_3297 || (!_10562))))))) : true)));
-                        GroupMemoryBarrierWithGroupSync();
-                        uint _10574 = meet[MEET_352C];
-                        uint _10575 = meet[MEET_352C + 1u];
+                        uint _10574;
+                        uint _10575;
+                        if (WaveGetLaneCount() == 64u)
+                        {
+                            _10574 = uint(WaveActiveAnyTrue(!(_373 ? (_480 || (_481 || (_527 || (_531 || (_3294 || (_3297 || (!_10562))))))) : true)));
+                            _10575 = 0u;
+                        }
+                        else
+                        {
+                            if (WaveIsFirstLane()) meet[MEET_352C + _280] = uint(WaveActiveAnyTrue(!(_373 ? (_480 || (_481 || (_527 || (_531 || (_3294 || (_3297 || (!_10562))))))) : true)));
+                            GroupMemoryBarrierWithGroupSync();
+                            _10574 = meet[MEET_352C];
+                            _10575 = meet[MEET_352C + 1u];
+                        }
                         uint _16016;
                         uint _16017;
                         uint _16018;
@@ -5365,23 +5424,59 @@ void comp_main()
                             // read at 0x3818-0x3820 (-log2(e) times v69, v68, v67: _8098, _8083, _8070). Each host wave gives its
                             // own and its first lane's; the console's first lane is the lower host wave's when it has one.
                             bool _bins_lane = _10584 && (0u != _10889);
-                            uint _bins_first = firstbitlow(WaveActiveBallot(_bins_lane).x) & 31u;
                             float _bins_f0 = asfloat(_8098);
                             precise float _bins_p0 = (-1.44269502162933349609375f) * _bins_f0;
                             float _bins_f1 = asfloat(_8083);
                             precise float _bins_p1 = (-1.44269502162933349609375f) * _bins_f1;
                             float _bins_f2 = asfloat(_8070);
                             precise float _bins_p2 = (-1.44269502162933349609375f) * _bins_f2;
-                            meet[MEET_BINS + 6u * _280] = WaveActiveMin(_10584 ? _10682 : 4294967295u);
-                            meet[MEET_BINS + 6u * _280 + 1u] = WaveActiveMax(_10584 ? _10685 : 0u);
-                            meet[MEET_BINS + 6u * _280 + 2u] = uint(WaveActiveAnyTrue(_bins_lane));
-                            meet[MEET_BINS + 6u * _280 + 3u] = WaveReadLaneAt(asuint((_bins_f0 == 0.0f) ? 0.0f : _bins_p0), _bins_first);
-                            meet[MEET_BINS + 6u * _280 + 4u] = WaveReadLaneAt(asuint((_bins_f1 == 0.0f) ? 0.0f : _bins_p1), _bins_first);
-                            meet[MEET_BINS + 6u * _280 + 5u] = WaveReadLaneAt(asuint((_bins_f2 == 0.0f) ? 0.0f : _bins_p2), _bins_first);
-                            GroupMemoryBarrierWithGroupSync();
-                            uint _10866 = min(meet[MEET_BINS], meet[MEET_BINS + 6u]);
-                            uint _10871 = max(meet[MEET_BINS + 1u], meet[MEET_BINS + 7u]);
-                            uint _bins_from = (meet[MEET_BINS + 2u] != 0u) ? MEET_BINS : (MEET_BINS + 6u);
+                            uint _bins_u0 = asuint((_bins_f0 == 0.0f) ? 0.0f : _bins_p0);
+                            uint _bins_u1 = asuint((_bins_f1 == 0.0f) ? 0.0f : _bins_p1);
+                            uint _bins_u2 = asuint((_bins_f2 == 0.0f) ? 0.0f : _bins_p2);
+                            uint _10866;
+                            uint _10871;
+                            uint _bins_any;
+                            uint _bins_v0;
+                            uint _bins_v1;
+                            uint _bins_v2;
+                            if (WaveGetLaneCount() == 64u)
+                            {
+                                uint4 _bins_b = WaveActiveBallot(_bins_lane);
+                                uint _bins_first = (_bins_b.x != 0u) ? firstbitlow(_bins_b.x) : (32u + (firstbitlow(_bins_b.y) & 31u));
+                                _10866 = WaveActiveMin(_10584 ? _10682 : 4294967295u);
+                                _10871 = WaveActiveMax(_10584 ? _10685 : 0u);
+                                _bins_any = uint((_bins_b.x | _bins_b.y) != 0u);
+                                _bins_v0 = WaveReadLaneAt(_bins_u0, _bins_first);
+                                _bins_v1 = WaveReadLaneAt(_bins_u1, _bins_first);
+                                _bins_v2 = WaveReadLaneAt(_bins_u2, _bins_first);
+                            }
+                            else
+                            {
+                                uint _bins_first = firstbitlow(WaveActiveBallot(_bins_lane).x) & 31u;
+                                uint _b_min = WaveActiveMin(_10584 ? _10682 : 4294967295u);
+                                uint _b_max = WaveActiveMax(_10584 ? _10685 : 0u);
+                                uint _b_any = uint(WaveActiveAnyTrue(_bins_lane));
+                                uint _b_v0 = WaveReadLaneAt(_bins_u0, _bins_first);
+                                uint _b_v1 = WaveReadLaneAt(_bins_u1, _bins_first);
+                                uint _b_v2 = WaveReadLaneAt(_bins_u2, _bins_first);
+                                if (WaveIsFirstLane())
+                                {
+                                    meet[MEET_BINS + 6u * _280] = _b_min;
+                                    meet[MEET_BINS + 6u * _280 + 1u] = _b_max;
+                                    meet[MEET_BINS + 6u * _280 + 2u] = _b_any;
+                                    meet[MEET_BINS + 6u * _280 + 3u] = _b_v0;
+                                    meet[MEET_BINS + 6u * _280 + 4u] = _b_v1;
+                                    meet[MEET_BINS + 6u * _280 + 5u] = _b_v2;
+                                }
+                                GroupMemoryBarrierWithGroupSync();
+                                _10866 = min(meet[MEET_BINS], meet[MEET_BINS + 6u]);
+                                _10871 = max(meet[MEET_BINS + 1u], meet[MEET_BINS + 7u]);
+                                _bins_any = meet[MEET_BINS + 2u] | meet[MEET_BINS + 8u];
+                                uint _bins_from = (meet[MEET_BINS + 2u] != 0u) ? MEET_BINS : (MEET_BINS + 6u);
+                                _bins_v0 = meet[_bins_from + 3u];
+                                _bins_v1 = meet[_bins_from + 4u];
+                                _bins_v2 = meet[_bins_from + 5u];
+                            }
                             uint _10891 = _10584 ? (_10871 >> 5u) : _10520;
                             uint _10892 = _10866 >> 5u;
                             uint _10893 = _10584 ? _10892 : _10529;
@@ -5389,7 +5484,7 @@ void comp_main()
                             bool _10895 = 0u != _10889;
                             // 0x3764-0x377c: a lane in EXEC at 0x3778 is a lane of _10584 with a non-zero word when the lowest word
                             // is not above the highest; for every lane of _10584, _10894 is that test.
-                            uint _10909 = (((_10866 >> 5u) <= (_10871 >> 5u)) && ((meet[MEET_BINS + 2u] | meet[MEET_BINS + 8u]) != 0u)) ? 1u : 0u;
+                            uint _10909 = (((_10866 >> 5u) <= (_10871 >> 5u)) && (_bins_any != 0u)) ? 1u : 0u;
                             uint _10910 = 0u;
                             uint _19664;
                             uint _19665;
@@ -5451,9 +5546,9 @@ void comp_main()
                                 float _10990 = asfloat(_8873);
                                 uint _10993 = _10921 ? asuint(mad(-0.92042255401611328125f, _10990, 1.0f)) : _10532;
                                 bool _10994 = 0.0f < _10984;
-                                uint _11018 = meet[_bins_from + 3u];
-                                uint _11042 = meet[_bins_from + 4u];
-                                uint _11066 = meet[_bins_from + 5u];
+                                uint _11018 = _bins_v0;
+                                uint _11042 = _bins_v1;
+                                uint _11066 = _bins_v2;
                                 bool _11067 = 0.0f != _10984;
                                 float _11068 = asfloat(_10921 ? asuint((_10984 == 0.0f) ? 0.0f : _10985) : _8070);
                                 float _11069 = asfloat(_10993);
@@ -5531,10 +5626,21 @@ void comp_main()
                                     {
                                         _11177 = asuint(heap_Buffer_float4(_10882).Load(min((_11157 + _11127), 134217727u)).x);
                                     }
-                                    meet[MEET_OR + 2u * (_11157 & 1u) + _280] = WaveActiveBitOr(_11161 ? _11177 : 0u);
-                                    GroupMemoryBarrierWithGroupSync();
-                                    uint _11180 = meet[MEET_OR + 2u * (_11157 & 1u)];
-                                    uint _11181 = meet[MEET_OR + 2u * (_11157 & 1u) + 1u];
+                                    uint _11180;
+                                    uint _11181;
+                                    if (WaveGetLaneCount() == 64u)
+                                    {
+                                        _11180 = WaveActiveBitOr(_11161 ? _11177 : 0u);
+                                        _11181 = 0u;
+                                    }
+                                    else
+                                    {
+                                        uint _or_w = WaveActiveBitOr(_11161 ? _11177 : 0u);
+                                        if (WaveIsFirstLane()) meet[MEET_OR + 2u * (_11157 & 1u) + _280] = _or_w;
+                                        GroupMemoryBarrierWithGroupSync();
+                                        _11180 = meet[MEET_OR + 2u * (_11157 & 1u)];
+                                        _11181 = meet[MEET_OR + 2u * (_11157 & 1u) + 1u];
+                                    }
                                     uint _11183 = _11157 << 5u;
                                     uint _11184 = _10866 - _11183;
                                     uint _11186 = (int(_11184) < int(0u)) ? _11184 : 0u;
@@ -10026,7 +10132,6 @@ void comp_main()
     }
 }
 
-[WaveSize(32)]
 [numthreads(64, 1, 1)]
 void main(SPIRV_Cross_Input stage_input)
 {

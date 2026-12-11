@@ -191,8 +191,10 @@ void rt_count(uint i, bool lanes)
     uint n = WaveActiveCountBits(lanes);
     if (WaveIsFirstLane() && n != 0u)
     {
+#ifdef LARP_RT_COUNTS
         uint was;
         rt_counts.InterlockedAdd(RT_COUNTS_AT + 4u * i, n, was);
+#endif
     }
 }
 cbuffer _63_65 : register(b0, space0)

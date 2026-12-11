@@ -64,7 +64,9 @@
 //! Settles and the title's fence waits order the queues on the CPU: what
 //! they wait for has run.
 
-use windows::Win32::Graphics::Direct3D12::{D3D12_COMMAND_LIST_TYPE, D3D12_COMMAND_LIST_TYPE_DIRECT};
+use windows::Win32::Graphics::Direct3D12::{
+    D3D12_COMMAND_LIST_TYPE, D3D12_COMMAND_LIST_TYPE_COMPUTE, D3D12_COMMAND_LIST_TYPE_DIRECT,
+};
 
 /// The host queue of the title's graphics queue, of the layer's own sends,
 /// presents and synchronous submissions.
@@ -72,14 +74,33 @@ pub(crate) const GRAPHICS: usize = 0;
 /// The host queue of the title's compute queues.
 pub(crate) const COMPUTE: usize = 1;
 
-/// The type of host queue [`COMPUTE`]. A second direct queue takes the
-/// host lists as they are made (all direct) and every resource state the
-/// layer moves textures to. A compute queue (`D3D12_COMMAND_LIST_TYPE_COMPUTE`)
-/// would need the compute queues' host lists and their preludes made of
-/// that type, and no move to or from a state of the graphics stages
-/// (targets, depth, pixel-shader reads) on them. The waits between the
-/// queues are fence waits, which a compute queue takes as they are.
-pub(crate) const COMPUTE_TYPE: D3D12_COMMAND_LIST_TYPE = D3D12_COMMAND_LIST_TYPE_DIRECT;
+/// `LARP_REAL_ASYNC_COMPUTE=1`: run the title's compute queues on a true
+/// hardware `D3D12_COMMAND_LIST_TYPE_COMPUTE` (ACE) queue instead of a second
+/// `DIRECT` queue, when two queues and late submissions are active.
+pub(crate) fn real_async_compute() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    let asked = *ON.get_or_init(|| {
+        let on = std::env::var_os("LARP_REAL_ASYNC_COMPUTE")
+            .is_some_and(|v| v == "1" || v.eq_ignore_ascii_case("on"));
+        if on {
+            tracing::info!(
+                "host queues: hardware COMPUTE (ACE) queue enabled (LARP_REAL_ASYNC_COMPUTE=1)"
+            );
+        }
+        on
+    });
+    asked && !one() && crate::host::late()
+}
+
+/// The type of host queue [`COMPUTE`]: `D3D12_COMMAND_LIST_TYPE_COMPUTE` when
+/// [`real_async_compute`] is enabled, else a second `DIRECT` queue.
+pub(crate) fn compute_type() -> D3D12_COMMAND_LIST_TYPE {
+    if real_async_compute() {
+        D3D12_COMMAND_LIST_TYPE_COMPUTE
+    } else {
+        D3D12_COMMAND_LIST_TYPE_DIRECT
+    }
+}
 
 /// The title's queue kind (`D3D12_COMMAND_LIST_TYPE`: 2 compute) as the
 /// host queue its submissions run on.

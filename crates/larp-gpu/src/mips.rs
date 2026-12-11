@@ -508,8 +508,21 @@ struct Mips {
 static MIPS: Mutex<Option<Mips>> = Mutex::new(None);
 
 fn with_mips<R>(f: impl FnOnce(&mut Mips) -> R) -> R {
-    let mut g = MIPS.lock().unwrap_or_else(|e| e.into_inner());
-    f(g.get_or_insert_with(Mips::default))
+    let (res, evicted) = {
+        let mut g = MIPS.lock().unwrap_or_else(|e| e.into_inner());
+        let m = g.get_or_insert_with(Mips::default);
+        let res = f(m);
+        let evicted = if m.store.evicted.is_empty() {
+            Vec::new()
+        } else {
+            std::mem::take(&mut m.store.evicted)
+        };
+        (res, evicted)
+    };
+    if !evicted.is_empty() {
+        crate::host::retire_release(0, evicted);
+    }
+    res
 }
 
 /// Buffers registered and not landed: with none, a request's destination
@@ -534,14 +547,24 @@ pub(crate) enum Op {
 unsafe impl Send for Op {}
 
 static OPS: Mutex<Vec<Op>> = Mutex::new(Vec::new());
+static OPS_PENDING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 fn queue(ops: impl IntoIterator<Item = Op>) {
-    OPS.lock().unwrap_or_else(|e| e.into_inner()).extend(ops);
+    let mut q = OPS.lock().unwrap_or_else(|e| e.into_inner());
+    q.extend(ops);
+    if !q.is_empty() {
+        OPS_PENDING.store(true, std::sync::atomic::Ordering::Release);
+    }
 }
 
 /// What waits for the submission about to start, in order.
 pub(crate) fn take() -> Vec<Op> {
-    std::mem::take(&mut *OPS.lock().unwrap_or_else(|e| e.into_inner()))
+    if !OPS_PENDING.load(std::sync::atomic::Ordering::Acquire) {
+        return Vec::new();
+    }
+    let mut q = OPS.lock().unwrap_or_else(|e| e.into_inner());
+    OPS_PENDING.store(false, std::sync::atomic::Ordering::Relaxed);
+    std::mem::take(&mut *q)
 }
 
 /// The record of `handle`, or the premise its use breaks: not of a
@@ -1537,6 +1560,9 @@ fn exchange(handle: u64, r: &Record, first: u32, shape: Arc<Shape>, hosted: Arc<
     let mut queued = OPS.lock().unwrap_or_else(|e| e.into_inner());
     crate::texevents::handle_shows(handle, r.key, first, shape, hosted);
     queued.extend(ops);
+    if !queued.is_empty() {
+        OPS_PENDING.store(true, std::sync::atomic::Ordering::Release);
+    }
 }
 
 /// A plain image of a texture's level ([`cpu_image`]: level 0;
@@ -1609,6 +1635,10 @@ struct Store {
     /// Ceiling on kept unused mip bytes updated once per frame from DXGI target
     /// or `LARP_KEPT_MIPS_MB` and enforced on every keep.
     limit: u64,
+    /// Evicted textures deferred to `retire_release` outside the `MIPS` lock
+    /// so `ID3D12Resource::Release` / D3D12MA frees never stall `with_mips` or
+    /// the render thread.
+    evicted: Vec<Arc<Hosted>>,
 }
 
 impl Store {
@@ -1658,7 +1688,9 @@ impl Store {
             self.kept_bytes = self.kept_bytes.saturating_sub(s.bytes);
             add(SUPERSEDED, 1);
         }
-        self.by_name.insert(name, Stored { hosted: hosted.clone(), key, users: 1, since: 0, bytes: 0, hashes });
+        if let Some(old) = self.by_name.insert(name, Stored { hosted: hosted.clone(), key, users: 1, since: 0, bytes: 0, hashes }) {
+            self.evicted.push(old.hosted);
+        }
         true
     }
 
@@ -1672,7 +1704,9 @@ impl Store {
             return;
         }
         let Some(bytes) = s.hosted.bytes() else {
-            self.by_name.remove(&name);
+            if let Some(old) = self.by_name.remove(&name) {
+                self.evicted.push(old.hosted);
+            }
             return;
         };
         self.tick += 1;
@@ -1757,7 +1791,9 @@ impl Store {
         add(DROPPED_BYTES, s.bytes);
         crate::cardmem::add(crate::cardmem::KEPT_DROPPED, 1);
         crate::cardmem::add(crate::cardmem::KEPT_DROPPED_BYTES, s.bytes);
-        Some(s.bytes)
+        let bytes = s.bytes;
+        self.evicted.push(s.hosted);
+        Some(bytes)
     }
 }
 
@@ -1827,9 +1863,17 @@ pub(crate) fn kept_bytes() -> u64 {
     with_mips(|m| m.store.kept_bytes)
 }
 
-/// The store's look at the card's memory once a submission
-/// (`Host::mips_send`).
+/// The store's look at the card's memory once a frame (`Host::mips_send`);
+/// `Store::release` already enforces the ceiling on every mid-frame keep, so
+/// skipping redundant same-frame locks avoids render-thread contention with
+/// storage workers.
 pub(crate) fn submission() {
+    static LAST_TRIM_FRAME: AtomicU64 = AtomicU64::new(u64::MAX);
+    let frame = crate::frame::current();
+    if LAST_TRIM_FRAME.load(Relaxed) == frame {
+        return;
+    }
+    LAST_TRIM_FRAME.store(frame, Relaxed);
     with_mips(|m| m.store.trim());
 }
 
@@ -2027,6 +2071,9 @@ pub fn hand_out_loaded(l: &Loaded) -> u64 {
             let mut queued = OPS.lock().unwrap_or_else(|e| e.into_inner());
             crate::texevents::handle_shows(handle, key, 0, shape.clone(), hosted.clone());
             queued.extend(ops);
+            if !queued.is_empty() {
+                OPS_PENDING.store(true, std::sync::atomic::Ordering::Release);
+            }
         }
         handle
     });

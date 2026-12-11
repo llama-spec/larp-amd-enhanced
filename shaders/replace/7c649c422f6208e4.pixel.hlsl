@@ -163,8 +163,15 @@ void frag_main()
     uint _523 = (((_499 + 128u) >> 5u) << 2u);
     uint _527 = (((_515 + 672u) >> 5u) << 2u);
     uint _531 = (((_515 + 192u) >> 5u) << 2u);
+    // Vectorized table B slot loads:
+    //   tb_500 = [+0x500 (1280), +0x520 (1312), +0x540 (1344)]
+    //   tb_480 = [+0x480 (1152), +0x4a0 (1184), +0x4c0 (1216), +0x4e0 (1248)]
+    //   tb_400 = [+0x400 (1024), +0x420 (1056), +0x440 (1088), +0x460 (1120)]
+    uint3 tb_500 = _9.Load3(((_499 + 1280u) >> 5u) << 2u);
+    uint4 tb_480 = _9.Load4(((_499 + 1152u) >> 5u) << 2u);
+    uint4 tb_400 = _9.Load4(((_499 + 1024u) >> 5u) << 2u);
     // Table B +0x540: the constant view the program reads its constants from (console s[52:55], 0x70).
-    uint cb_word = _9.Load(((_499 + 1344u) >> 5u) << 2u);
+    uint cb_word = tb_500.z;
     bool cb_hi = (cb_word >> 31u) != 0u;
     uint cb_base = cb_hi ? (cb_word << 4u) : 0u;
     uint cb_slot = min((cb_hi ? 606783u : cb_word), 999999u);
@@ -174,7 +181,7 @@ void frag_main()
     uint _2561 = _9.Load(_531);
     uint _2680 = min(_9.Load(_527), 999999u);
     Texture2DArray<float4> h_2680 = heap_tex2darr(_2680);
-    uint _4012 = _9.Load(((_499 + 1280u) >> 5u) << 2u);
+    uint _4012 = tb_500.x;
     bool _4014 = (_4012 >> 31u) != 0u;
     uint _4016 = _4014 ? (_4012 << 4u) : 0u;
     uint _4018 = min((_4014 ? 606783u : _4012), 999999u);
@@ -215,11 +222,11 @@ void frag_main()
     precise float _30 = _726 * _737;
     precise float _31 = saturate(((_726 == 0.0f) || (_737 == 0.0f)) ? 0.0f : _30) - _705.w;
     float _744 = saturate(_31);
-    precise float _32 = _28 - heap_tex2d(min(_9.Load(((_499 + 1024u) >> 5u) << 2u), 999999u)).SampleLevel(_12, float2(TEXCOORD.x, TEXCOORD.y), 0.0f).x;
+    precise float _32 = _28 - heap_tex2d(min(tb_400.x, 999999u)).SampleLevel(_12, float2(TEXCOORD.x, TEXCOORD.y), 0.0f).x;
     precise float _33 = 1.0f / _32;
     precise float _34 = _648 * _33;
     float _748 = ((_648 == 0.0f) || (_33 == 0.0f)) ? 0.0f : _34;
-    float4 _760 = heap_tex2d(min(_9.Load(((_499 + 1216u) >> 5u) << 2u), 999999u)).Sample(_13, float2(TEXCOORD.x, TEXCOORD.y));
+    float4 _760 = heap_tex2d(min(tb_480.z, 999999u)).Sample(_13, float2(TEXCOORD.x, TEXCOORD.y));
     float _761 = _760.x;
     float _762 = _760.y;
     float _763 = _760.z;
@@ -444,7 +451,7 @@ void frag_main()
     {
         float _1349 = asfloat(_1336);
         float _1356 = saturate(mad(saturate(_1349), _1094.y, _1095));
-        float4 _1359 = heap_tex2d(min(_9.Load(((_499 + 1152u) >> 5u) << 2u), 999999u)).Sample(_13, float2(TEXCOORD.x, TEXCOORD.y));
+        float4 _1359 = heap_tex2d(min(tb_480.x, 999999u)).Sample(_13, float2(TEXCOORD.x, TEXCOORD.y));
         precise float _93 = _1359.x - _1156;
         precise float _94 = _1359.y - _1161;
         precise float _95 = _1359.z - _1170;
@@ -697,7 +704,7 @@ void frag_main()
             precise float _164 = _2515 + _2516;
             precise float _165 = 0.96875f * _163;
             precise float _166 = 1.0f / max(9.9999999392252902907785028219223e-09f, _162);
-            float4 _2532 = heap_tex3d(min(_9.Load(((_499 + 1184u) >> 5u) << 2u), 999999u)).Sample(_13, float3(TEXCOORD.x, TEXCOORD.y, mad(_165, _166, 0.015625f)));
+            float4 _2532 = heap_tex3d(min(tb_480.y, 999999u)).Sample(_13, float3(TEXCOORD.x, TEXCOORD.y, mad(_165, _166, 0.015625f)));
             float _2533 = _2532.x;
             float _2534 = _2532.y;
             float4 _2537 = heap_tex2d(min(_9.Load(((_499 + 928u) >> 5u) << 2u), 999999u)).Sample(_13, float2(TEXCOORD.x, TEXCOORD.y));
@@ -727,7 +734,7 @@ void frag_main()
         bool _2637 = _2635 == 0.0f;
         float _2641 = asfloat(_2336);
         precise float _175 = _2635 * _2641;
-        uint _2653 = _9.Load(((_499 + 1312u) >> 5u) << 2u);
+        uint _2653 = tb_500.y;
         bool _2655 = (_2653 >> 31u) != 0u;
         uint _2659 = min((_2655 ? 606783u : _2653), 999999u);
         uint _2663 = min(((_2655 ? (_2653 << 4u) : 0u) + 64u), 2147483584u) >> 2u;
@@ -739,7 +746,7 @@ void frag_main()
         precise float _177 = _2672 * _2606;
         float _2700 = asfloat(_2334);
         precise float _178 = _2635 * _2700;
-        float4 _2707 = heap_tex2d(min(_9.Load(((_499 + 1248u) >> 5u) << 2u), 999999u)).Sample(_14, float2(mad(((_2671 == 0.0f) || _2690) ? 0.0f : _176, mad(h_2680.Load(int4(uint3(_2633, _2634, _2673), 0u)).x, 2.0f, -1.0f), TEXCOORD.x), mad(((_2672 == 0.0f) || _2690) ? 0.0f : _177, mad(h_2680.Load(int4(uint3(_2634, _2633, _2673), 0u)).x, 2.0f, -1.0f), TEXCOORD.y)));
+        float4 _2707 = heap_tex2d(min(tb_480.w, 999999u)).Sample(_14, float2(mad(((_2671 == 0.0f) || _2690) ? 0.0f : _176, mad(h_2680.Load(int4(uint3(_2633, _2634, _2673), 0u)).x, 2.0f, -1.0f), TEXCOORD.x), mad(((_2672 == 0.0f) || _2690) ? 0.0f : _177, mad(h_2680.Load(int4(uint3(_2634, _2633, _2673), 0u)).x, 2.0f, -1.0f), TEXCOORD.y)));
         float _2708 = _2707.x;
         float _2709 = _2707.y;
         float _2710 = _2707.z;
@@ -1016,7 +1023,7 @@ void frag_main()
             float _3311 = mad(_213, _3304, _3134);
             float _3312 = mad(_214, _3304, _3132);
             float _3313 = mad(_215, _3304, _3136);
-            float4 _3316 = heap_tex2d(min(_9.Load(((_499 + 1120u) >> 5u) << 2u), 999999u)).Sample(_13, float2(TEXCOORD.x, TEXCOORD.y));
+            float4 _3316 = heap_tex2d(min(tb_400.w, 999999u)).Sample(_13, float2(TEXCOORD.x, TEXCOORD.y));
             float _3318 = _3316.y;
             precise float _216 = _748 - _3271;
             precise float _217 = (-0.0f) - asfloat(h_3101.Load(48u + _3207));
@@ -1305,7 +1312,7 @@ void frag_main()
         bool _3951 = _3855 == 0.0f;
         precise float _296 = _3855 * _293;
         precise float _297 = 1.0f / mad(_291, TEXCOORD.y, _3936);
-        float4 _3962 = heap_tex2d(min(_9.Load(((_499 + 1056u) >> 5u) << 2u), 999999u)).Sample(_13, float2(mad((_3951 || (_292 == 0.0f)) ? 0.0f : _295, _297, _289), mad((_3951 || (_293 == 0.0f)) ? 0.0f : _296, _294, _288)));
+        float4 _3962 = heap_tex2d(min(tb_400.y, 999999u)).Sample(_13, float2(mad((_3951 || (_292 == 0.0f)) ? 0.0f : _295, _297, _289), mad((_3951 || (_293 == 0.0f)) ? 0.0f : _296, _294, _288)));
         precise float _298 = _3962.x - _3896;
         precise float _299 = _3962.y - _3898;
         precise float _300 = _3962.z - _3900;

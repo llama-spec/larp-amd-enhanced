@@ -137,6 +137,9 @@ uint table_base(uint t) { return t == 0u ? ud[1].x : ud[1].y; }
 // The word of the table's list for that descriptor (t252). No bound: the offset is below 2^29 by its
 // arithmetic and the list's view is a bounded one.
 uint list_word(uint t, uint b) { return table_lists.Load(((table_base(t) + b) >> 5u) << 2u); }
+uint2 list_word2(uint t, uint b) { return table_lists.Load2(((table_base(t) + b) >> 5u) << 2u); }
+uint3 list_word3(uint t, uint b) { return table_lists.Load3(((table_base(t) + b) >> 5u) << 2u); }
+uint4 list_word4(uint t, uint b) { return table_lists.Load4(((table_base(t) + b) >> 5u) << 2u); }
 // The bytes (0, 4, 8, 12) the raw view at a slot begins before the console's view (t253, a root view:
 // its index bounded).
 uint view_shift(uint e) { return view_shifts.Load(min(e, 2097151u) << 2u); }
@@ -226,7 +229,6 @@ int med3_i32_(int a, int b, int c) { int lo = min(a, b), hi = max(a, b); return 
 uint med3_i32(uint a, uint b, uint c) { return uint(med3_i32_(int(a), int(b), int(c))); }
 uint mul_hi_u32(uint a, uint b) { return uint((uint64_t(a) * uint64_t(b)) >> 32u); }
 
-[WaveSize(32)]
 [numthreads(256, 1, 1)]
 void main(uint3 group_id : SV_GroupID, uint gi : SV_GroupIndex)
 {
@@ -280,51 +282,28 @@ void main(uint3 group_id : SV_GroupID, uint gi : SV_GroupIndex)
         j_07ce8 = false, j_07d14 = false, j_07d3c = false, j_07d78 = false, j_07e70 = false;
     uint heap0 = 0u, heap1 = 0u;
 
-    // The list words of the views (table, byte offset of the descriptor), each read once.
+    // The list words of the views (table, byte offset of the descriptor), vectorized across contiguous slots.
     uint e_0_60 = list_word(0u, 0x60u);
     uint e_0_a0 = list_word(0u, 0xa0u);
-    uint e_0_120 = list_word(0u, 0x120u);
-    uint e_0_140 = list_word(0u, 0x140u);
+    uint2 e_0_120_140 = list_word2(0u, 0x120u); uint e_0_120 = e_0_120_140.x; uint e_0_140 = e_0_120_140.y;
     uint e_0_1e0 = list_word(0u, 0x1e0u);
     uint e_0_220 = list_word(0u, 0x220u);
     uint e_0_260 = list_word(0u, 0x260u);
     uint e_0_2c0 = list_word(0u, 0x2c0u);
-    uint e_0_320 = list_word(0u, 0x320u);
-    uint e_0_340 = list_word(0u, 0x340u);
-    uint e_0_360 = list_word(0u, 0x360u);
-    uint e_0_380 = list_word(0u, 0x380u);
-    uint e_0_3c0 = list_word(0u, 0x3c0u);
-    uint e_0_3e0 = list_word(0u, 0x3e0u);
-    uint e_0_420 = list_word(0u, 0x420u);
-    uint e_0_440 = list_word(0u, 0x440u);
-    uint e_0_480 = list_word(0u, 0x480u);
-    uint e_0_4a0 = list_word(0u, 0x4a0u);
-    uint e_0_4c0 = list_word(0u, 0x4c0u);
-    uint e_0_4e0 = list_word(0u, 0x4e0u);
-    uint e_0_520 = list_word(0u, 0x520u);
-    uint e_0_540 = list_word(0u, 0x540u);
-    uint e_0_560 = list_word(0u, 0x560u);
+    uint4 e_0_320_380 = list_word4(0u, 0x320u); uint e_0_320 = e_0_320_380.x; uint e_0_340 = e_0_320_380.y; uint e_0_360 = e_0_320_380.z; uint e_0_380 = e_0_320_380.w;
+    uint2 e_0_3c0_3e0 = list_word2(0u, 0x3c0u); uint e_0_3c0 = e_0_3c0_3e0.x; uint e_0_3e0 = e_0_3c0_3e0.y;
+    uint2 e_0_420_440 = list_word2(0u, 0x420u); uint e_0_420 = e_0_420_440.x; uint e_0_440 = e_0_420_440.y;
+    uint4 e_0_480_4e0 = list_word4(0u, 0x480u); uint e_0_480 = e_0_480_4e0.x; uint e_0_4a0 = e_0_480_4e0.y; uint e_0_4c0 = e_0_480_4e0.z; uint e_0_4e0 = e_0_480_4e0.w;
+    uint3 e_0_520_560 = list_word3(0u, 0x520u); uint e_0_520 = e_0_520_560.x; uint e_0_540 = e_0_520_560.y; uint e_0_560 = e_0_520_560.z;
     uint e_0_5e0 = list_word(0u, 0x5e0u);
-    uint e_0_680 = list_word(0u, 0x680u);
-    uint e_0_6a0 = list_word(0u, 0x6a0u);
+    uint2 e_0_680_6a0 = list_word2(0u, 0x680u); uint e_0_680 = e_0_680_6a0.x; uint e_0_6a0 = e_0_680_6a0.y;
     uint e_0_6e0 = list_word(0u, 0x6e0u);
-    uint e_0_720 = list_word(0u, 0x720u);
-    uint e_0_740 = list_word(0u, 0x740u);
-    uint e_0_760 = list_word(0u, 0x760u);
-    uint e_0_780 = list_word(0u, 0x780u);
-    uint e_0_7c0 = list_word(0u, 0x7c0u);
-    uint e_0_7e0 = list_word(0u, 0x7e0u);
-    uint e_0_840 = list_word(0u, 0x840u);
-    uint e_0_860 = list_word(0u, 0x860u);
-    uint e_0_880 = list_word(0u, 0x880u);
-    uint e_0_8a0 = list_word(0u, 0x8a0u);
-    uint e_1_0 = list_word(1u, 0x0u);
-    uint e_1_20 = list_word(1u, 0x20u);
+    uint4 e_0_720_780 = list_word4(0u, 0x720u); uint e_0_720 = e_0_720_780.x; uint e_0_740 = e_0_720_780.y; uint e_0_760 = e_0_720_780.z; uint e_0_780 = e_0_720_780.w;
+    uint2 e_0_7c0_7e0 = list_word2(0u, 0x7c0u); uint e_0_7c0 = e_0_7c0_7e0.x; uint e_0_7e0 = e_0_7c0_7e0.y;
+    uint4 e_0_840_8a0 = list_word4(0u, 0x840u); uint e_0_840 = e_0_840_8a0.x; uint e_0_860 = e_0_840_8a0.y; uint e_0_880 = e_0_840_8a0.z; uint e_0_8a0 = e_0_840_8a0.w;
+    uint2 e_1_0_20 = list_word2(1u, 0x0u); uint e_1_0 = e_1_0_20.x; uint e_1_20 = e_1_0_20.y;
     uint e_1_80 = list_word(1u, 0x80u);
-    uint e_1_c0 = list_word(1u, 0xc0u);
-    uint e_1_e0 = list_word(1u, 0xe0u);
-    uint e_1_100 = list_word(1u, 0x100u);
-    uint e_1_120 = list_word(1u, 0x120u);
+    uint4 e_1_c0_120 = list_word4(1u, 0xc0u); uint e_1_c0 = e_1_c0_120.x; uint e_1_e0 = e_1_c0_120.y; uint e_1_100 = e_1_c0_120.z; uint e_1_120 = e_1_c0_120.w;
     uint sh_0_60 = view_shift(e_0_60);
     uint sh_0_120 = view_shift(e_0_120);
     uint sh_0_140 = view_shift(e_0_140);
@@ -334,65 +313,40 @@ void main(uint3 group_id : SV_GroupID, uint gi : SV_GroupIndex)
     uint sh_1_0 = view_shift(e_1_0);
     uint sh_1_20 = view_shift(e_1_20);
     uint sh_1_80 = view_shift(e_1_80);
-    // Hoisted descriptor handles (created once at entry instead of inside 353 if(live) blocks)
+    // Keep only hot multi-use descriptor handles live across the shader to avoid SGPR spilling;
+    // cold 1-2x handles are fetched inline at their branch site.
     Texture2D<float4> h_e_0_360 = tex(e_0_360);
     Texture2D<float4> h_e_0_6e0 = tex(e_0_6e0);
     Texture2D<float4> h_e_0_6a0 = tex(e_0_6a0);
     Texture2D<float4> h_e_0_540 = tex(e_0_540);
-    Texture2D<float4> h_e_0_380 = tex(e_0_380);
-    Texture2D<float4> h_e_0_720 = tex(e_0_720);
-    Texture2D<float4> h_e_0_4c0 = tex(e_0_4c0);
-    Texture2D<float4> h_e_0_340 = tex(e_0_340);
-    Texture2D<float4> h_e_0_520 = tex(e_0_520);
-    Texture2D<float4> h_e_0_3e0 = tex(e_0_3e0);
-    Texture2D<float4> h_e_0_760 = tex(e_0_760);
-    Texture2D<float4> h_e_0_420 = tex(e_0_420);
-    Texture2D<float4> h_e_0_4a0 = tex(e_0_4a0);
-    Texture2D<float4> h_e_0_4e0 = tex(e_0_4e0);
-    Texture2D<float4> h_e_0_3c0 = tex(e_0_3c0);
-    Texture2D<float4> h_e_0_680 = tex(e_0_680);
-    Texture2D<float4> h_e_0_560 = tex(e_0_560);
-    Texture2D<float4> h_e_0_740 = tex(e_0_740);
-    Texture2D<float4> h_e_0_2c0 = tex(e_0_2c0);
-    Texture2D<float4> h_e_0_320 = tex(e_0_320);
-    Texture2D<float4> h_e_0_440 = tex(e_0_440);
-    Texture2D<float4> h_e_0_480 = tex(e_0_480);
-    Texture2DArray<float4> h_e_0_5e0 = tex_array(e_0_5e0);
     uint2 p_e_1_120 = cbv_at(e_1_120, 0u); ByteAddressBuffer h_e_1_120 = heap_bab(p_e_1_120.x); uint off_e_1_120 = p_e_1_120.y << 2u;
     uint2 p_e_1_e0 = cbv_at(e_1_e0, 0u); ByteAddressBuffer h_e_1_e0 = heap_bab(p_e_1_e0.x); uint off_e_1_e0 = p_e_1_e0.y << 2u;
     uint2 p_e_1_100 = cbv_at(e_1_100, 0u); ByteAddressBuffer h_e_1_100 = heap_bab(p_e_1_100.x); uint off_e_1_100 = p_e_1_100.y << 2u;
     uint2 p_e_0_860 = cbv_at(e_0_860, 0u); ByteAddressBuffer h_e_0_860 = heap_bab(p_e_0_860.x); uint off_e_0_860 = p_e_0_860.y << 2u;
     uint2 p_e_0_840 = cbv_at(e_0_840, 0u); ByteAddressBuffer h_e_0_840 = heap_bab(p_e_0_840.x); uint off_e_0_840 = p_e_0_840.y << 2u;
     uint2 p_e_0_8a0 = cbv_at(e_0_8a0, 0u); ByteAddressBuffer h_e_0_8a0 = heap_bab(p_e_0_8a0.x); uint off_e_0_8a0 = p_e_0_8a0.y << 2u;
-    uint2 p_e_0_880 = cbv_at(e_0_880, 0u); ByteAddressBuffer h_e_0_880 = heap_bab(p_e_0_880.x); uint off_e_0_880 = p_e_0_880.y << 2u;
-    uint2 p_e_1_c0 = cbv_at(e_1_c0, 0u); ByteAddressBuffer h_e_1_c0 = heap_bab(p_e_1_c0.x); uint off_e_1_c0 = p_e_1_c0.y << 2u;
     ByteAddressBuffer h_e_0_140 = heap_bab(min(e_0_140, NULL_SLOT));
     ByteAddressBuffer h_e_1_80 = heap_bab(min(e_1_80, NULL_SLOT));
-    ByteAddressBuffer h_e_0_120 = heap_bab(min(e_0_120, NULL_SLOT));
-    ByteAddressBuffer h_e_1_0 = heap_bab(min(e_1_0, NULL_SLOT));
-    ByteAddressBuffer h_e_1_20 = heap_bab(min(e_1_20, NULL_SLOT));
-    ByteAddressBuffer h_e_0_60 = heap_bab(min(e_0_60, NULL_SLOT));
-    ByteAddressBuffer h_e_0_1e0 = heap_bab(min(e_0_1e0, NULL_SLOT));
-    ByteAddressBuffer h_e_0_220 = heap_bab(min(e_0_220, NULL_SLOT));
-    ByteAddressBuffer h_e_0_260 = heap_bab(min(e_0_260, NULL_SLOT));
-
 
     // table 1 +0x0 dwords 272..287 (0x1034, 0x1684, 0x2678, 0x2b1c; 0x4d0c, 0x5d00, 0x61a4)
     uint2 w_c_1_0_272 = raw_const(e_1_0, sh_1_0, 272u);
-    uint c_1_0_272_0 = view_dword(w_c_1_0_272, 0u);
-    uint c_1_0_272_1 = view_dword(w_c_1_0_272, 1u);
-    uint c_1_0_272_2 = view_dword(w_c_1_0_272, 2u);
-    uint c_1_0_272_3 = view_dword(w_c_1_0_272, 3u);
+    uint4 c_1_0_272 = heap_bab(w_c_1_0_272.x).Load4(w_c_1_0_272.y << 2u);
+    uint c_1_0_272_0 = c_1_0_272.x;
+    uint c_1_0_272_1 = c_1_0_272.y;
+    uint c_1_0_272_2 = c_1_0_272.z;
+    uint c_1_0_272_3 = c_1_0_272.w;
     // table 1 +0xe0 dwords 80..111 (0x13c4, 0x1b14, 0x1bbc; 0x4a4c, 0x519c, 0x5244)
-    uint2 w_c_1_e0_80 = cbv_at(e_1_e0, 80u);
-    uint c_1_e0_80_0 = view_dword(w_c_1_e0_80, 0u);
-    uint c_1_e0_80_1 = view_dword(w_c_1_e0_80, 1u);
-    uint c_1_e0_80_2 = view_dword(w_c_1_e0_80, 2u);
-    uint c_1_e0_80_3 = view_dword(w_c_1_e0_80, 3u);
-    uint c_1_e0_80_4 = view_dword(w_c_1_e0_80, 4u);
-    uint c_1_e0_80_5 = view_dword(w_c_1_e0_80, 5u);
-    uint c_1_e0_80_6 = view_dword(w_c_1_e0_80, 6u);
-    uint c_1_e0_80_7 = view_dword(w_c_1_e0_80, 7u);
+    uint _b_c_1_e0_80 = min(off_e_1_e0 + 80u, MAX_BYTE);
+    uint4 c_1_e0_80_lo = h_e_1_e0.Load4(_b_c_1_e0_80);
+    uint4 c_1_e0_80_hi = h_e_1_e0.Load4(_b_c_1_e0_80 + 16u);
+    uint c_1_e0_80_0 = c_1_e0_80_lo.x;
+    uint c_1_e0_80_1 = c_1_e0_80_lo.y;
+    uint c_1_e0_80_2 = c_1_e0_80_lo.z;
+    uint c_1_e0_80_3 = c_1_e0_80_lo.w;
+    uint c_1_e0_80_4 = c_1_e0_80_hi.x;
+    uint c_1_e0_80_5 = c_1_e0_80_hi.y;
+    uint c_1_e0_80_6 = c_1_e0_80_hi.z;
+    uint c_1_e0_80_7 = c_1_e0_80_hi.w;
 
     // ---- 0x00-0x110: the tile. The console's first lane reads it and passes it to the wave
     // (v_readfirstlane at 0xc4, 0x104-0x10c); its address is the same for every thread, which reads it
@@ -411,9 +365,11 @@ void main(uint3 group_id : SV_GroupID, uint gi : SV_GroupIndex)
         s85 = tile >> 16u;                            // 0xd8: the tile's flags
     }
 
-    // The words of the two exchanges below, cleared before either is written.
-    if (gi < 8u) wave_flags[gi] = 0u;
-    GroupMemoryBarrierWithGroupSync();
+    // The words of the two exchanges below, cleared before either is written (skipped on Wave64).
+    if (WaveGetLaneCount() != 64u) {
+        if (gi < 8u) wave_flags[gi] = 0u;
+        GroupMemoryBarrierWithGroupSync();
+    }
 
     if (live) {
         { uint _b = (68u + sh_1_80) & ~3u; uint4 _q0 = h_e_1_80.Load4(_b + 0u); s64 = _q0.x; s65 = _q0.y; s66 = _q0.z; s67 = _q0.w; } // 000fc
@@ -442,19 +398,19 @@ void main(uint3 group_id : SV_GroupID, uint gi : SV_GroupIndex)
         scc = s88 == 0x0u; // 001bc
         if (ex) v9 = asuint(mul_legacy(asfloat(s67), asfloat(v3))); // 001c0
         { uint _b = min(off_e_1_e0 + 32u, MAX_BYTE); uint4 _q0 = h_e_1_e0.Load4(_b + 0u); s68 = _q0.x; s69 = _q0.y; s70 = _q0.z; s71 = _q0.w; } // 001c8
-        if (ex) { float4 t = h_e_0_680.Load(int3(uint2(v22, v21), 0)); v40 = asuint(t.x); v41 = asuint(t.y); v42 = asuint(t.z); v43 = asuint(t.w); } // 001d0
+        if (ex) { float4 t = tex(e_0_680).Load(int3(uint2(v22, v21), 0)); v40 = asuint(t.x); v41 = asuint(t.y); v42 = asuint(t.z); v43 = asuint(t.w); } // 001d0
         { uint _b = min(off_e_1_120 + 32u, MAX_BYTE); uint4 _q0 = h_e_1_120.Load4(_b + 0u); s0 = _q0.x; s1 = _q0.y; s2 = _q0.z; s3 = _q0.w; } // 001dc
         { uint _b = min(off_e_1_120 + 64u, MAX_BYTE); uint2 _d0 = h_e_1_120.Load2(_b + 0u); s82 = _d0.x; s83 = _d0.y; } // 001e4
-        if (ex) { float4 t = h_e_0_3c0.Load(int3(uint2(v22, v21), 0)); v2 = asuint(t.w); } // 001ec
-        if (ex) { float4 t = h_e_0_560.Load(int3(uint2(v22, v21), 0)); v37 = asuint(t.x); v38 = asuint(t.z); v39 = asuint(t.w); } // 001f8
+        if (ex) { float4 t = tex(e_0_3c0).Load(int3(uint2(v22, v21), 0)); v2 = asuint(t.w); } // 001ec
+        if (ex) { float4 t = tex(e_0_560).Load(int3(uint2(v22, v21), 0)); v37 = asuint(t.x); v38 = asuint(t.z); v39 = asuint(t.w); } // 001f8
         if (ex) { float4 t = h_e_0_540.Load(int3(uint2(v22, v21), 0)); v6 = asuint(t.x); } // 00204
         { uint _b = min(off_e_1_120 + 0u, MAX_BYTE); uint4 _q0 = h_e_1_120.Load4(_b + 0u); s16 = _q0.x; s17 = _q0.y; s18 = _q0.z; s19 = _q0.w; uint4 _q4 = h_e_1_120.Load4(_b + 16u); s20 = _q4.x; s21 = _q4.y; s22 = _q4.z; s23 = _q4.w; } // 00214
         { uint _b = min(off_e_1_e0 + 0u, MAX_BYTE); uint4 _q0 = h_e_1_e0.Load4(_b + 0u); s8 = _q0.x; s9 = _q0.y; s10 = _q0.z; s11 = _q0.w; uint4 _q4 = h_e_1_e0.Load4(_b + 16u); s12 = _q4.x; s13 = _q4.y; s14 = _q4.z; s15 = _q4.w; } // 0021c
         if (ex) v10 = asuint(fmad(asfloat(v9), -2.0f, 1.0f)); // 00224
         { uint _b = (308u + sh_0_140) & ~3u; s88 = h_e_0_140.Load(_b + 0u); } // 0022c
-        if (ex) { float4 t = h_e_0_320.Load(int3(uint2(v22, v21), 0)); v13 = asuint(t.y); } // 00234
+        if (ex) { float4 t = tex(e_0_320).Load(int3(uint2(v22, v21), 0)); v13 = asuint(t.y); } // 00234
         m76 = scc ? ex : false; // 00240
-        if (ex) { float4 t = h_e_0_440.Load(int3(uint2(v22, v21), 0)); v3 = asuint(t.y); v4 = asuint(t.z); v5 = asuint(t.w); } // 00244
+        if (ex) { float4 t = tex(e_0_440).Load(int3(uint2(v22, v21), 0)); v3 = asuint(t.y); v4 = asuint(t.z); v5 = asuint(t.w); } // 00244
         s3 = s85 & 0x8u; scc = s3 != 0u; // 00254
         scc = s3 == 0x0u; // 00258
         m72 = scc ? ex : false; // 0025c
@@ -935,10 +891,10 @@ void main(uint3 group_id : SV_GroupID, uint gi : SV_GroupIndex)
         if (ex) v5 = uint(asfloat(v6)); // 00a24
         if (ex) v6 = v5 >> (0x5u & 31u); // 00a28
         if (ex) v5 = 0x1u << (v5 & 31u); // 00a2c
-        if (ex) { float4 t = h_e_0_480.Load(int3(uint2(v22, v21), 0)); v44 = asuint(t.x); v45 = asuint(t.y); v46 = asuint(t.z); v47 = asuint(t.w); } // 00a38
+        if (ex) { float4 t = tex(e_0_480).Load(int3(uint2(v22, v21), 0)); v44 = asuint(t.x); v45 = asuint(t.y); v46 = asuint(t.z); v47 = asuint(t.w); } // 00a38
         m20 = ex; // 00a48
         if (ex) v38 = typed_x(e_0_a0, v6); // 00a4c
-        if (ex) { float4 t = h_e_0_740.Load(int3(uint2(v22, v21), 0)); v40 = asuint(t.x); v41 = asuint(t.y); v42 = asuint(t.z); v43 = asuint(t.w); } // 00a54
+        if (ex) { float4 t = tex(e_0_740).Load(int3(uint2(v22, v21), 0)); v40 = asuint(t.x); v41 = asuint(t.y); v42 = asuint(t.z); v43 = asuint(t.w); } // 00a54
         if (ex) v6 = asuint(mul_legacy(255.0f, asfloat(v44))); // 00a64
         if (ex) v8 = asuint(mul_legacy(255.0f, asfloat(v45))); // 00a6c
         if (ex) v23 = asuint(mul_legacy(255.0f, asfloat(v46))); // 00a74
@@ -1057,7 +1013,7 @@ void main(uint3 group_id : SV_GroupID, uint gi : SV_GroupIndex)
         if (ex) v42 = asuint(fsub(1.0f, asfloat(v42))); // 00cc0
         if (ex) v50 = asuint(mul_legacy(asfloat(s33), asfloat(v3))); // 00cc8
         if (ex) v51 = asuint(mul_legacy(asfloat(s33), asfloat(v4))); // 00ccc
-        if (ex) { float4 t = h_e_0_2c0.SampleLevel(SAMPLER_00000000_00c00000_18500000_00000000, float2(asfloat(v50), asfloat(v51)), 0.0f); v50 = asuint(t.x); v51 = asuint(t.y); } // 00cd0
+        if (ex) { float4 t = tex(e_0_2c0).SampleLevel(SAMPLER_00000000_00c00000_18500000_00000000, float2(asfloat(v50), asfloat(v51)), 0.0f); v50 = asuint(t.x); v51 = asuint(t.y); } // 00cd0
         if (ex) v51 = asuint(fmad(asfloat(v51), 2.0f, -1.0f)); // 00ce0
         if (ex) v50 = asuint(fmad(asfloat(v50), 2.0f, -1.0f)); // 00ce8
         if (ex) v51 = asuint(mul_legacy(asfloat(s32), asfloat(v51))); // 00cf0
@@ -1278,7 +1234,7 @@ void main(uint3 group_id : SV_GroupID, uint gi : SV_GroupIndex)
         j_046f0 = j_046f0 || (!ex); live = !(!ex); // 01074
     }
     if (live) {
-        if (ex) { float4 t = h_e_0_4a0.Load(int3(uint2(v22, v21), 0)); v3 = asuint(t.x); } // 01084
+        if (ex) { float4 t = tex(e_0_4a0).Load(int3(uint2(v22, v21), 0)); v3 = asuint(t.x); } // 01084
         { uint _b = (8u + sh_1_80) & ~3u; s8 = h_e_1_80.Load(_b + 0u); } // 0109c
         if (ex) v4 = v17 >> (0x6u & 31u); // 010a4
         vcc = ex && (0.0f == asfloat(v36)); // 010a8
@@ -1305,7 +1261,7 @@ void main(uint3 group_id : SV_GroupID, uint gi : SV_GroupIndex)
     if (live) {
         if (ex) v3 = 0x0u; // 01130
         if (ex) v37 = 0x3f800000u; // 01134
-        { uint _b = (580u + sh_0_120) & ~3u; uint2 _d0 = h_e_0_120.Load2(_b + 0u); s16 = _d0.x; s17 = _d0.y; } // 0113c
+        { uint _b = (580u + sh_0_120) & ~3u; uint2 _d0 = heap_bab(min(e_0_120, NULL_SLOT)).Load2(_b + 0u); s16 = _d0.x; s17 = _d0.y; } // 0113c
         { uint _b = min(off_e_1_e0 + 528u, MAX_BYTE); uint4 _q0 = h_e_1_e0.Load4(_b + 0u); s8 = _q0.x; s9 = _q0.y; s10 = _q0.z; s11 = _q0.w; uint4 _q4 = h_e_1_e0.Load4(_b + 16u); s12 = _q4.x; s13 = _q4.y; s14 = _q4.z; s15 = _q4.w; } // 01144
         { uint _b = min(off_e_1_e0 + 560u, MAX_BYTE); uint4 _q0 = h_e_1_e0.Load4(_b + 0u); s0 = _q0.x; s1 = _q0.y; s2 = _q0.z; s3 = _q0.w; } // 0114c
         if (ex) v4 = asuint(mul_legacy(asfloat(s8), asfloat(v39))); // 01158
@@ -1338,7 +1294,7 @@ void main(uint3 group_id : SV_GroupID, uint gi : SV_GroupIndex)
         s1 = 0xc00000u; // 011e0
         s2 = 0x14500000u; // 011e8
         s3 = 0x0u; // 011f0
-        if (ex) { float4 t = h_e_0_4e0.SampleLevel(SAMPLER_00000092_00c00000_14500000_00000000, float2(asfloat(v8), asfloat(v36)), asfloat(v3)); v3 = asuint(t.x); v4 = asuint(t.y); v5 = asuint(t.z); } // 011f8
+        if (ex) { float4 t = tex(e_0_4e0).SampleLevel(SAMPLER_00000092_00c00000_14500000_00000000, float2(asfloat(v8), asfloat(v36)), asfloat(v3)); v3 = asuint(t.x); v4 = asuint(t.y); v5 = asuint(t.z); } // 011f8
         if (ex) v8 = asuint(vmax(asfloat(v42), asfloat(v43))); // 01204
         if (ex) v8 = asuint(fadd(-0.9f, asfloat(v8))); // 01208
         if (ex) v37 = asuint(saturate(mul_legacy(10.0f, asfloat(v8)))); // 01210
@@ -1369,7 +1325,7 @@ void main(uint3 group_id : SV_GroupID, uint gi : SV_GroupIndex)
         if (ex) v38 = asuint(mul_legacy(asfloat(v34), asfloat(v32))); // 01290
         if (ex) v32 = asuint(mul_legacy(asfloat(v34), asfloat(v33))); // 01294
         { uint _b = (1520u + sh_0_140) & ~3u; s54 = h_e_0_140.Load(_b + 0u); } // 0129c
-        if (ex) { float4 t = h_e_0_5e0.Load(int4(uint3(v3, v5, v4), 0)); v3 = asuint(t.x); } // 012a4
+        if (ex) { float4 t = tex_array(e_0_5e0).Load(int4(uint3(v3, v5, v4), 0)); v3 = asuint(t.x); } // 012a4
         s2 = s54 & 0x3fu; scc = s2 != 0u; // 012b4
         if (ex) v5 = asuint(float(s2 & 0xffu)); // 012b8
         { uint _b = min(off_e_1_e0 + 136u, MAX_BYTE); uint2 _d0 = h_e_1_e0.Load2(_b + 0u); s52 = _d0.x; s53 = _d0.y; } // 012bc
@@ -1660,9 +1616,9 @@ void main(uint3 group_id : SV_GroupID, uint gi : SV_GroupIndex)
         if (ex) v46 = asuint(saturate(mul_legacy(5.00000048f, asfloat(v46)))); // 01938
         if (ex) v51 = asuint(fadd(fmul(-2.0f, asfloat(v46)), 3.0f)); // 01944
         if (ex) v46 = asuint(mul_legacy(asfloat(v46), asfloat(v46))); // 0194c
-        if (ex) { float4 t = h_e_0_4c0.SampleLevel(SAMPLER_00000092_00c00000_14500000_00000000, float2(asfloat(v47), asfloat(v48)), 0.0f); v38 = asuint(t.x); v39 = asuint(t.y); v40 = asuint(t.z); v41 = asuint(t.w); } // 01954
+        if (ex) { float4 t = tex(e_0_4c0).SampleLevel(SAMPLER_00000092_00c00000_14500000_00000000, float2(asfloat(v47), asfloat(v48)), 0.0f); v38 = asuint(t.x); v39 = asuint(t.y); v40 = asuint(t.z); v41 = asuint(t.w); } // 01954
         if (ex) v46 = asuint(mul_legacy(asfloat(v46), asfloat(v51))); // 0196c
-        if (ex) { float4 t = h_e_0_380.SampleLevel(SAMPLER_00000092_00c00000_14500000_00000000, float2(asfloat(v49), asfloat(v50)), 0.0f); v42 = asuint(t.x); v43 = asuint(t.y); v44 = asuint(t.z); v45 = asuint(t.w); } // 01974
+        if (ex) { float4 t = tex(e_0_380).SampleLevel(SAMPLER_00000092_00c00000_14500000_00000000, float2(asfloat(v49), asfloat(v50)), 0.0f); v42 = asuint(t.x); v43 = asuint(t.y); v44 = asuint(t.z); v45 = asuint(t.w); } // 01974
         if (ex) v42 = asuint(fsub(asfloat(v42), asfloat(v38))); // 01990
         if (ex) v43 = asuint(fsub(asfloat(v43), asfloat(v39))); // 01994
         if (ex) v44 = asuint(fsub(asfloat(v44), asfloat(v40))); // 01998
@@ -1671,8 +1627,8 @@ void main(uint3 group_id : SV_GroupID, uint gi : SV_GroupIndex)
         if (ex) v52 = asuint(fmad(asfloat(v46), asfloat(v43), asfloat(v39))); // 019a8
         if (ex) v53 = asuint(fmad(asfloat(v46), asfloat(v44), asfloat(v40))); // 019b0
         if (ex) v54 = asuint(fmad(asfloat(v46), asfloat(v45), asfloat(v41))); // 019b8
-        if (ex) { float4 t = h_e_0_720.SampleLevel(SAMPLER_00000092_00c00000_14500000_00000000, float2(asfloat(v47), asfloat(v48)), 0.0f); v38 = asuint(t.x); v39 = asuint(t.y); v40 = asuint(t.z); v41 = asuint(t.w); } // 019c4
-        if (ex) { float4 t = h_e_0_340.SampleLevel(SAMPLER_00000092_00c00000_14500000_00000000, float2(asfloat(v49), asfloat(v50)), 0.0f); v42 = asuint(t.x); v43 = asuint(t.y); v44 = asuint(t.z); v45 = asuint(t.w); } // 019e0
+        if (ex) { float4 t = tex(e_0_720).SampleLevel(SAMPLER_00000092_00c00000_14500000_00000000, float2(asfloat(v47), asfloat(v48)), 0.0f); v38 = asuint(t.x); v39 = asuint(t.y); v40 = asuint(t.z); v41 = asuint(t.w); } // 019c4
+        if (ex) { float4 t = tex(e_0_340).SampleLevel(SAMPLER_00000092_00c00000_14500000_00000000, float2(asfloat(v49), asfloat(v50)), 0.0f); v42 = asuint(t.x); v43 = asuint(t.y); v44 = asuint(t.z); v45 = asuint(t.w); } // 019e0
         if (ex) v43 = asuint(fsub(asfloat(v43), asfloat(v39))); // 019f0
         if (ex) v44 = asuint(fsub(asfloat(v44), asfloat(v40))); // 019f4
         if (ex) v45 = asuint(fsub(asfloat(v45), asfloat(v41))); // 019f8
@@ -1765,7 +1721,7 @@ void main(uint3 group_id : SV_GroupID, uint gi : SV_GroupIndex)
         j_01ba4 = j_01ba4 || (!ex); live = !(!ex); // 01b84
     }
     if (live) {
-        if (ex) { float4 t = h_e_0_760.Load(int3(uint2(v36, v37), 0)); v28 = asuint(t.x); } // 01b98
+        if (ex) { float4 t = tex(e_0_760).Load(int3(uint2(v36, v37), 0)); v28 = asuint(t.x); } // 01b98
     }
     live = live || j_01ba4; // 01ba4
     if (live) {
@@ -1793,7 +1749,7 @@ void main(uint3 group_id : SV_GroupID, uint gi : SV_GroupIndex)
         m10 = vcc || m10; scc = m10; // 01c08
         vcc = ex && m40; scc = vcc; // 01c0c
         if (ex) v39 = m10 ? 0x1u : 0x0u; // 01c10
-        if (ex) { float4 t = h_e_0_420.SampleLevel(SAMPLER_00000092_00c00000_14000000_00000000, float2(asfloat(v25), asfloat(v26)), 0.0f); v28 = asuint(t.x); } // 01c1c
+        if (ex) { float4 t = tex(e_0_420).SampleLevel(SAMPLER_00000092_00c00000_14000000_00000000, float2(asfloat(v25), asfloat(v26)), 0.0f); v28 = asuint(t.x); } // 01c1c
         j_01ca4 = j_01ca4 || (!vcc); live = !(!vcc); // 01c28
     }
     if (live) {
@@ -1807,7 +1763,7 @@ void main(uint3 group_id : SV_GroupID, uint gi : SV_GroupIndex)
         s21 = 0xc00000u; // 01c48
         s22 = 0x14000000u; // 01c50
         s23 = 0x0u; // 01c54
-        if (ex) { float4 t = h_e_0_520.SampleLevel(SAMPLER_00000092_00c00000_14000000_00000000, float2(asfloat(v25), asfloat(v26)), 0.0f); v36 = asuint(t.x); v37 = asuint(t.y); } // 01c5c
+        if (ex) { float4 t = tex(e_0_520).SampleLevel(SAMPLER_00000092_00c00000_14000000_00000000, float2(asfloat(v25), asfloat(v26)), 0.0f); v36 = asuint(t.x); v37 = asuint(t.y); } // 01c5c
         if (ex) v36 = asuint(fsub(asfloat(v27), asfloat(v36))); // 01c6c
         if (ex) v33 = asuint(fmad(0.5f, asfloat(v33), asfloat(v37))); // 01c70
         if (ex) v36 = asuint(mul_legacy(asfloat(v36), asfloat(v35))); // 01c78
@@ -2143,7 +2099,7 @@ void main(uint3 group_id : SV_GroupID, uint gi : SV_GroupIndex)
         s17 = 0xc00000u; // 02590
         s18 = 0x14500000u; // 02598
         s19 = 0x0u; // 025a0
-        if (ex) { float4 t = h_e_0_3e0.SampleLevel(SAMPLER_00000092_00c00000_14500000_00000000, float2(asfloat(v25), asfloat(v26)), 0.0f); v29 = asuint(t.x); v30 = asuint(t.y); v31 = asuint(t.z); } // 025a8
+        if (ex) { float4 t = tex(e_0_3e0).SampleLevel(SAMPLER_00000092_00c00000_14500000_00000000, float2(asfloat(v25), asfloat(v26)), 0.0f); v29 = asuint(t.x); v30 = asuint(t.y); v31 = asuint(t.z); } // 025a8
     }
     live = live || j_025b4; // 025b4
     if (live) {
@@ -2702,7 +2658,7 @@ void main(uint3 group_id : SV_GroupID, uint gi : SV_GroupIndex)
         if (ex) v31 = 0x20u & v18; // 030bc
         if (ex) v28 = asuint(fmad(asfloat(v22), asfloat(v24), asfloat(v26))); // 030c0
         m28 = ex; // 030c8
-        { uint _b = min(off_e_0_880 + 536u, MAX_BYTE); s0 = h_e_0_880.Load(_b + 0u); } // 030d0
+        { uint2 _w = cbv_at(e_0_880, 536u); s0 = view_dword(_w, 0u); } // 030d0
         s1 = 0xc00000u; // 030d8
         s2 = 0x14000000u; // 030e0
         s3 = 0x0u; // 030e4
@@ -3478,9 +3434,14 @@ void main(uint3 group_id : SV_GroupID, uint gi : SV_GroupIndex)
     // ---- exchange 0: the s_bcnt1 of VCC at 03f88 and its branch, over the console wave of 64 (threads
     // 64 w .. 64 w + 63 of the group): a thread that is at 03f88 with its VCC bit set marks its console
     // wave's word; after the barrier every thread reads its wave's word. ----
-    if (live && vcc) wave_flags[0u * 4u + (gi >> 6u)] = 1u;
-    GroupMemoryBarrierWithGroupSync();
-    bool wave_any0 = wave_flags[0u * 4u + (gi >> 6u)] != 0u;
+    bool wave_any0;
+    if (WaveGetLaneCount() == 64u) {
+        wave_any0 = WaveActiveAnyTrue(live && vcc);
+    } else {
+        if (WaveActiveAnyTrue(live && vcc) && WaveIsFirstLane()) wave_flags[0u * 4u + (gi >> 6u)] = 1u;
+        GroupMemoryBarrierWithGroupSync();
+        wave_any0 = wave_flags[0u * 4u + (gi >> 6u)] != 0u;
+    }
     if (live) {
         scc = wave_any0; s16 = scc ? 1u : 0u; // s_bcnt1 of VCC over the console wave: the exchange above // 03f88
         j_0468c = j_0468c || (!scc); live = !(!scc); // 03f8c
@@ -3910,7 +3871,7 @@ void main(uint3 group_id : SV_GroupID, uint gi : SV_GroupIndex)
         vcc = ex && (0.0f == asfloat(v36)); // 0470c
         if (ex) v8 = 0x3f800000u; // 04710
         if (ex) v4 = 0x1u & v4; // 04714
-        if (ex) { float4 t = h_e_0_4a0.Load(int3(uint2(v22, v21), 0)); v3 = asuint(t.x); } // 0471c
+        if (ex) { float4 t = tex(e_0_4a0).Load(int3(uint2(v22, v21), 0)); v3 = asuint(t.x); } // 0471c
         { uint _b = (8u + sh_1_80) & ~3u; s8 = h_e_1_80.Load(_b + 0u); } // 04734
         { uint _b = min(off_e_1_120 + 280u, MAX_BYTE); s20 = h_e_1_120.Load(_b + 0u); } // 04740
         { uint _b = min(off_e_1_120 + 48u, MAX_BYTE); uint4 _q0 = h_e_1_120.Load4(_b + 0u); s48 = _q0.x; s49 = _q0.y; s50 = _q0.z; s51 = _q0.w; } // 04748
@@ -3933,7 +3894,7 @@ void main(uint3 group_id : SV_GroupID, uint gi : SV_GroupIndex)
     if (live) {
         if (ex) v3 = 0x0u; // 047b8
         if (ex) v37 = 0x3f800000u; // 047bc
-        { uint _b = (580u + sh_0_120) & ~3u; uint2 _d0 = h_e_0_120.Load2(_b + 0u); s16 = _d0.x; s17 = _d0.y; } // 047c4
+        { uint _b = (580u + sh_0_120) & ~3u; uint2 _d0 = heap_bab(min(e_0_120, NULL_SLOT)).Load2(_b + 0u); s16 = _d0.x; s17 = _d0.y; } // 047c4
         { uint _b = min(off_e_1_e0 + 528u, MAX_BYTE); uint4 _q0 = h_e_1_e0.Load4(_b + 0u); s8 = _q0.x; s9 = _q0.y; s10 = _q0.z; s11 = _q0.w; uint4 _q4 = h_e_1_e0.Load4(_b + 16u); s12 = _q4.x; s13 = _q4.y; s14 = _q4.z; s15 = _q4.w; } // 047cc
         { uint _b = min(off_e_1_e0 + 560u, MAX_BYTE); uint4 _q0 = h_e_1_e0.Load4(_b + 0u); s0 = _q0.x; s1 = _q0.y; s2 = _q0.z; s3 = _q0.w; } // 047d4
         if (ex) v4 = asuint(mul_legacy(asfloat(s8), asfloat(v39))); // 047e0
@@ -3966,7 +3927,7 @@ void main(uint3 group_id : SV_GroupID, uint gi : SV_GroupIndex)
         s1 = 0xc00000u; // 04868
         s2 = 0x14500000u; // 04870
         s3 = 0x0u; // 04878
-        if (ex) { float4 t = h_e_0_4e0.SampleLevel(SAMPLER_00000092_00c00000_14500000_00000000, float2(asfloat(v8), asfloat(v36)), asfloat(v3)); v3 = asuint(t.x); v4 = asuint(t.y); v5 = asuint(t.z); } // 04880
+        if (ex) { float4 t = tex(e_0_4e0).SampleLevel(SAMPLER_00000092_00c00000_14500000_00000000, float2(asfloat(v8), asfloat(v36)), asfloat(v3)); v3 = asuint(t.x); v4 = asuint(t.y); v5 = asuint(t.z); } // 04880
         if (ex) v8 = asuint(vmax(asfloat(v42), asfloat(v43))); // 0488c
         if (ex) v8 = asuint(fadd(-0.9f, asfloat(v8))); // 04890
         if (ex) v37 = asuint(saturate(mul_legacy(10.0f, asfloat(v8)))); // 04898
@@ -3997,7 +3958,7 @@ void main(uint3 group_id : SV_GroupID, uint gi : SV_GroupIndex)
         if (ex) v38 = asuint(mul_legacy(asfloat(v34), asfloat(v32))); // 04918
         if (ex) v32 = asuint(mul_legacy(asfloat(v34), asfloat(v33))); // 0491c
         { uint _b = (1520u + sh_0_140) & ~3u; s50 = h_e_0_140.Load(_b + 0u); } // 04924
-        if (ex) { float4 t = h_e_0_5e0.Load(int4(uint3(v3, v5, v4), 0)); v3 = asuint(t.x); } // 0492c
+        if (ex) { float4 t = tex_array(e_0_5e0).Load(int4(uint3(v3, v5, v4), 0)); v3 = asuint(t.x); } // 0492c
         s2 = s50 & 0x3fu; scc = s2 != 0u; // 0493c
         if (ex) v5 = asuint(float(s2 & 0xffu)); // 04940
         { uint _b = min(off_e_1_e0 + 136u, MAX_BYTE); uint2 _d0 = h_e_1_e0.Load2(_b + 0u); s48 = _d0.x; s49 = _d0.y; } // 04944
@@ -4288,9 +4249,9 @@ void main(uint3 group_id : SV_GroupID, uint gi : SV_GroupIndex)
         if (ex) v46 = asuint(saturate(mul_legacy(5.00000048f, asfloat(v46)))); // 04fc0
         if (ex) v51 = asuint(fadd(fmul(-2.0f, asfloat(v46)), 3.0f)); // 04fcc
         if (ex) v46 = asuint(mul_legacy(asfloat(v46), asfloat(v46))); // 04fd4
-        if (ex) { float4 t = h_e_0_4c0.SampleLevel(SAMPLER_00000092_00c00000_14500000_00000000, float2(asfloat(v47), asfloat(v48)), 0.0f); v38 = asuint(t.x); v39 = asuint(t.y); v40 = asuint(t.z); v41 = asuint(t.w); } // 04fdc
+        if (ex) { float4 t = tex(e_0_4c0).SampleLevel(SAMPLER_00000092_00c00000_14500000_00000000, float2(asfloat(v47), asfloat(v48)), 0.0f); v38 = asuint(t.x); v39 = asuint(t.y); v40 = asuint(t.z); v41 = asuint(t.w); } // 04fdc
         if (ex) v46 = asuint(mul_legacy(asfloat(v46), asfloat(v51))); // 04ff4
-        if (ex) { float4 t = h_e_0_380.SampleLevel(SAMPLER_00000092_00c00000_14500000_00000000, float2(asfloat(v49), asfloat(v50)), 0.0f); v42 = asuint(t.x); v43 = asuint(t.y); v44 = asuint(t.z); v45 = asuint(t.w); } // 04ffc
+        if (ex) { float4 t = tex(e_0_380).SampleLevel(SAMPLER_00000092_00c00000_14500000_00000000, float2(asfloat(v49), asfloat(v50)), 0.0f); v42 = asuint(t.x); v43 = asuint(t.y); v44 = asuint(t.z); v45 = asuint(t.w); } // 04ffc
         if (ex) v42 = asuint(fsub(asfloat(v42), asfloat(v38))); // 05018
         if (ex) v43 = asuint(fsub(asfloat(v43), asfloat(v39))); // 0501c
         if (ex) v44 = asuint(fsub(asfloat(v44), asfloat(v40))); // 05020
@@ -4299,8 +4260,8 @@ void main(uint3 group_id : SV_GroupID, uint gi : SV_GroupIndex)
         if (ex) v52 = asuint(fmad(asfloat(v46), asfloat(v43), asfloat(v39))); // 05030
         if (ex) v53 = asuint(fmad(asfloat(v46), asfloat(v44), asfloat(v40))); // 05038
         if (ex) v54 = asuint(fmad(asfloat(v46), asfloat(v45), asfloat(v41))); // 05040
-        if (ex) { float4 t = h_e_0_720.SampleLevel(SAMPLER_00000092_00c00000_14500000_00000000, float2(asfloat(v47), asfloat(v48)), 0.0f); v38 = asuint(t.x); v39 = asuint(t.y); v40 = asuint(t.z); v41 = asuint(t.w); } // 0504c
-        if (ex) { float4 t = h_e_0_340.SampleLevel(SAMPLER_00000092_00c00000_14500000_00000000, float2(asfloat(v49), asfloat(v50)), 0.0f); v42 = asuint(t.x); v43 = asuint(t.y); v44 = asuint(t.z); v45 = asuint(t.w); } // 05068
+        if (ex) { float4 t = tex(e_0_720).SampleLevel(SAMPLER_00000092_00c00000_14500000_00000000, float2(asfloat(v47), asfloat(v48)), 0.0f); v38 = asuint(t.x); v39 = asuint(t.y); v40 = asuint(t.z); v41 = asuint(t.w); } // 0504c
+        if (ex) { float4 t = tex(e_0_340).SampleLevel(SAMPLER_00000092_00c00000_14500000_00000000, float2(asfloat(v49), asfloat(v50)), 0.0f); v42 = asuint(t.x); v43 = asuint(t.y); v44 = asuint(t.z); v45 = asuint(t.w); } // 05068
         if (ex) v43 = asuint(fsub(asfloat(v43), asfloat(v39))); // 05078
         if (ex) v44 = asuint(fsub(asfloat(v44), asfloat(v40))); // 0507c
         if (ex) v45 = asuint(fsub(asfloat(v45), asfloat(v41))); // 05080
@@ -4393,7 +4354,7 @@ void main(uint3 group_id : SV_GroupID, uint gi : SV_GroupIndex)
         j_0522c = j_0522c || (!ex); live = !(!ex); // 0520c
     }
     if (live) {
-        if (ex) { float4 t = h_e_0_760.Load(int3(uint2(v36, v37), 0)); v28 = asuint(t.x); } // 05220
+        if (ex) { float4 t = tex(e_0_760).Load(int3(uint2(v36, v37), 0)); v28 = asuint(t.x); } // 05220
     }
     live = live || j_0522c; // 0522c
     if (live) {
@@ -4421,7 +4382,7 @@ void main(uint3 group_id : SV_GroupID, uint gi : SV_GroupIndex)
         m10 = vcc || m10; scc = m10; // 05290
         vcc = ex && m40; scc = vcc; // 05294
         if (ex) v39 = m10 ? 0x1u : 0x0u; // 05298
-        if (ex) { float4 t = h_e_0_420.SampleLevel(SAMPLER_00000092_00c00000_14000000_00000000, float2(asfloat(v25), asfloat(v26)), 0.0f); v28 = asuint(t.x); } // 052a4
+        if (ex) { float4 t = tex(e_0_420).SampleLevel(SAMPLER_00000092_00c00000_14000000_00000000, float2(asfloat(v25), asfloat(v26)), 0.0f); v28 = asuint(t.x); } // 052a4
         j_0532c = j_0532c || (!vcc); live = !(!vcc); // 052b0
     }
     if (live) {
@@ -4435,7 +4396,7 @@ void main(uint3 group_id : SV_GroupID, uint gi : SV_GroupIndex)
         s21 = 0xc00000u; // 052d0
         s22 = 0x14000000u; // 052d8
         s23 = 0x0u; // 052dc
-        if (ex) { float4 t = h_e_0_520.SampleLevel(SAMPLER_00000092_00c00000_14000000_00000000, float2(asfloat(v25), asfloat(v26)), 0.0f); v36 = asuint(t.x); v37 = asuint(t.y); } // 052e4
+        if (ex) { float4 t = tex(e_0_520).SampleLevel(SAMPLER_00000092_00c00000_14000000_00000000, float2(asfloat(v25), asfloat(v26)), 0.0f); v36 = asuint(t.x); v37 = asuint(t.y); } // 052e4
         if (ex) v36 = asuint(fsub(asfloat(v27), asfloat(v36))); // 052f4
         if (ex) v33 = asuint(fmad(0.5f, asfloat(v33), asfloat(v37))); // 052f8
         if (ex) v36 = asuint(mul_legacy(asfloat(v36), asfloat(v35))); // 05300
@@ -4771,7 +4732,7 @@ void main(uint3 group_id : SV_GroupID, uint gi : SV_GroupIndex)
         s17 = 0xc00000u; // 05c18
         s18 = 0x14500000u; // 05c20
         s19 = 0x0u; // 05c28
-        if (ex) { float4 t = h_e_0_3e0.SampleLevel(SAMPLER_00000092_00c00000_14500000_00000000, float2(asfloat(v25), asfloat(v26)), 0.0f); v29 = asuint(t.x); v30 = asuint(t.y); v31 = asuint(t.z); } // 05c30
+        if (ex) { float4 t = tex(e_0_3e0).SampleLevel(SAMPLER_00000092_00c00000_14500000_00000000, float2(asfloat(v25), asfloat(v26)), 0.0f); v29 = asuint(t.x); v30 = asuint(t.y); v31 = asuint(t.z); } // 05c30
     }
     live = live || j_05c3c; // 05c3c
     if (live) {
@@ -5329,7 +5290,7 @@ void main(uint3 group_id : SV_GroupID, uint gi : SV_GroupIndex)
         if (ex) v30 = asuint(fmad(asfloat(v25), asfloat(v24), asfloat(v9))); // 0673c
         if (ex) v31 = 0x20u & v18; // 06744
         if (ex) v26 = asuint(fmad(asfloat(v28), asfloat(v24), asfloat(v22))); // 06748
-        { uint _b = min(off_e_0_880 + 536u, MAX_BYTE); s0 = h_e_0_880.Load(_b + 0u); } // 06754
+        { uint2 _w = cbv_at(e_0_880, 536u); s0 = view_dword(_w, 0u); } // 06754
         s1 = 0xc00000u; // 0675c
         s2 = 0x14000000u; // 06764
         s3 = 0x0u; // 06768
@@ -6106,9 +6067,14 @@ void main(uint3 group_id : SV_GroupID, uint gi : SV_GroupIndex)
     // ---- exchange 1: the s_bcnt1 of VCC at 07610 and its branch, over the console wave of 64 (threads
     // 64 w .. 64 w + 63 of the group): a thread that is at 07610 with its VCC bit set marks its console
     // wave's word; after the barrier every thread reads its wave's word. ----
-    if (live && vcc) wave_flags[1u * 4u + (gi >> 6u)] = 1u;
-    GroupMemoryBarrierWithGroupSync();
-    bool wave_any1 = wave_flags[1u * 4u + (gi >> 6u)] != 0u;
+    bool wave_any1;
+    if (WaveGetLaneCount() == 64u) {
+        wave_any1 = WaveActiveAnyTrue(live && vcc);
+    } else {
+        if (WaveActiveAnyTrue(live && vcc) && WaveIsFirstLane()) wave_flags[1u * 4u + (gi >> 6u)] = 1u;
+        GroupMemoryBarrierWithGroupSync();
+        wave_any1 = wave_flags[1u * 4u + (gi >> 6u)] != 0u;
+    }
     if (live) {
         scc = wave_any1; s16 = scc ? 1u : 0u; // s_bcnt1 of VCC over the console wave: the exchange above // 07610
         j_07d14 = j_07d14 || (!scc); live = !(!scc); // 07614

@@ -161,6 +161,40 @@ impl Staging {
         Piece { buffer: a.buffer.clone(), offset: at, data: unsafe { a.data.add(at as usize) }, arena: Some(i) }
     }
 
+    /// Attempts to extend the most recently cut piece in `arena_idx`
+    /// (`offset..offset + prev_len`) in-place by `extra` bytes without cutting
+    /// a new piece or cloning the buffer handle. Succeeds only when `arena_idx`
+    /// is still the current arena, no other cut happened since `offset`, the
+    /// combined length stays within [`ARENA_PIECE_MOST`], and the arena has
+    /// enough room. Returns the mapped write pointer at `offset + prev_len`.
+    pub(crate) fn try_extend_last(
+        &mut self,
+        arena_idx: usize,
+        offset: u64,
+        prev_len: u64,
+        extra: u64,
+    ) -> Option<*mut u8> {
+        if self.current != Some(arena_idx) || extra == 0 {
+            return None;
+        }
+        let new_len = prev_len.checked_add(extra)?;
+        if new_len > ARENA_PIECE_MOST {
+            return None;
+        }
+        let a = self.arenas.get_mut(arena_idx)?;
+        let expected_used = offset.checked_add(prev_len.max(1).next_multiple_of(16))?;
+        if a.used != expected_used {
+            return None;
+        }
+        let new_used = offset.checked_add(new_len.max(1).next_multiple_of(16))?;
+        if new_used > ARENA {
+            return None;
+        }
+        a.used = new_used;
+        // SAFETY: `offset + prev_len + extra <= new_used <= ARENA`.
+        Some(unsafe { a.data.add((offset + prev_len) as usize) })
+    }
+
     /// A piece cut from arena `arena` (a [`Piece`]'s) is taken by
     /// submission `number`: the arena is used again once that one has
     /// finished. Nothing for a buffer of its own.

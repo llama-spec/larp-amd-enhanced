@@ -2689,6 +2689,9 @@ impl State {
         self.host_heaps = [0; 2];
         self.input_vertex = None;
         self.input_index = None;
+        if list.alloc_kind() == crate::allocators::COMPUTE {
+            return;
+        }
         if self.topology_set {
             self.set_topology(list, self.topology);
         }

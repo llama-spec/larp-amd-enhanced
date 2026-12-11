@@ -362,6 +362,46 @@ impl Feed {
     /// made, and nothing was taken or queued.
     fn queue(&mut self, start: usize, from: usize, to: usize, made: &mut Option<Made>) -> Result<(), Want> {
         let len = (to - from) as u64;
+        let new_at = (from - start) as u64;
+        // Fast path: extend the immediately preceding queued upload in-place
+        // in the current staging arena when adjacent or within a 64-byte
+        // cache-line gap (and no `cards_own` range lies in the gap). Keeps
+        // write-combined copies on the announcing threads while cutting
+        // `CopyBufferRegion` counts and `copy_trim` work on the submit thread.
+        const INLINE_COALESCE_GAP: u64 = 64;
+        if let Some(last) = self.queued.last_mut()
+            && let Some(arena_idx) = last.arena
+            && let Some(last_end_at) = last.at.checked_add(last.len)
+            && new_at >= last_end_at
+        {
+            let gap = new_at - last_end_at;
+            if gap <= INLINE_COALESCE_GAP {
+                let gap_start = start + last_end_at as usize;
+                let hits_cards_own = gap > 0 && {
+                    let i = self.cards_own.partition_point(|&(_, b)| b <= gap_start);
+                    self.cards_own.get(i).is_some_and(|&(a, _)| a < from)
+                };
+                if !hits_cards_own
+                    && let Some(dst) = self.staging.try_extend_last(arena_idx, last.offset, last.len, gap + len)
+                {
+                    let copy_len = (gap + len) as usize;
+                    #[cfg(feature = "diagnostics")]
+                    if let Some(model) = &mut self.model {
+                        let beside = &mut model[last_end_at as usize..to - start];
+                        take(gap_start, beside.as_mut_ptr(), copy_len);
+                        // SAFETY: `dst` is mapped upload memory of `copy_len` bytes, apart from `model`.
+                        unsafe { std::ptr::copy_nonoverlapping(beside.as_ptr(), dst, copy_len) };
+                        last.len += gap + len;
+                        QUEUED.store(true, Ordering::Release);
+                        return Ok(());
+                    }
+                    take(gap_start, dst, copy_len);
+                    last.len += gap + len;
+                    QUEUED.store(true, Ordering::Release);
+                    return Ok(());
+                }
+            }
+        }
         let Piece { buffer, offset, data, arena } = self.staging.cut_from(len, made)?;
         // With the check: taken into the model, and from there into the
         // upload memory (write-combined: not read back).
@@ -372,12 +412,12 @@ impl Feed {
             // SAFETY: `data` is mapped upload memory of `to - from` bytes,
             // apart from the model.
             unsafe { std::ptr::copy_nonoverlapping(beside.as_ptr(), data, to - from) };
-            self.queued.push(Queued { buffer, offset, arena, at: (from - start) as u64, len });
+            self.queued.push(Queued { buffer, offset, arena, at: new_at, len });
             QUEUED.store(true, Ordering::Release);
             return Ok(());
         }
         take(from, data, to - from);
-        self.queued.push(Queued { buffer, offset, arena, at: (from - start) as u64, len });
+        self.queued.push(Queued { buffer, offset, arena, at: new_at, len });
         QUEUED.store(true, Ordering::Release);
         Ok(())
     }

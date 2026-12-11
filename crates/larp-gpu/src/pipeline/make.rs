@@ -348,10 +348,22 @@ static KEPT_DRAWN: AtomicU64 = AtomicU64::new(0);
 /// Maximum previously-used graphics host PSOs kept resident during warmup
 /// (bounded to prevent RAM bloat across thousands of unused PSOs).
 const USED_RESIDENT_CAP: u64 = 5120;
+/// Raised resident PSO cap for cards with `>= 12 GiB` reported local VRAM
+/// budget so long sessions avoid late pipeline churn/drops.
+const USED_RESIDENT_CAP_HIGH_VRAM: u64 = 8192;
+const HIGH_VRAM_BUDGET_BYTES: u64 = 12 << 30;
 /// Minimum available physical RAM (2 GiB) required before keeping extra
 /// previously-used graphics PSOs resident during warmup.
 const USED_MIN_AVAILABLE_RAM: u64 = 2 << 30;
 static DRAWN_VRAM_LOW: AtomicBool = AtomicBool::new(false);
+
+fn default_used_resident_cap(vram_budget: Option<u64>) -> u64 {
+    if vram_budget.is_some_and(|b| b >= HIGH_VRAM_BUDGET_BYTES) {
+        USED_RESIDENT_CAP_HIGH_VRAM
+    } else {
+        USED_RESIDENT_CAP
+    }
+}
 
 fn parse_drawn_pipeline_limit(value: Option<&str>) -> Result<Option<u64>, String> {
     let Some(v) = value.map(str::trim) else {
@@ -368,22 +380,26 @@ fn parse_drawn_pipeline_limit(value: Option<&str>) -> Result<Option<u64>, String
 }
 
 fn used_resident_cap() -> u64 {
-    static LIMIT: OnceLock<u64> = OnceLock::new();
-    *LIMIT.get_or_init(|| {
+    static OVERRIDE: OnceLock<Option<u64>> = OnceLock::new();
+    let explicit = *OVERRIDE.get_or_init(|| {
         let raw = std::env::var("LARP_DRAWN_PIPELINE_LIMIT").ok();
         match parse_drawn_pipeline_limit(raw.as_deref()) {
-            Ok(Some(limit)) => limit,
-            Ok(None) => USED_RESIDENT_CAP,
+            Ok(limit) => limit,
             Err(bad) => {
                 tracing::warn!(
                     value = %bad,
                     default = USED_RESIDENT_CAP,
                     "pipelines: LARP_DRAWN_PIPELINE_LIMIT is not a count; using default cap"
                 );
-                USED_RESIDENT_CAP
+                None
             }
         }
-    })
+    });
+    if let Some(limit) = explicit {
+        return limit;
+    }
+    let budget = crate::cardmem::figures().filter(|f| f.budget != 0).map(|f| f.budget);
+    default_used_resident_cap(budget)
 }
 
 fn can_keep_used_resident() -> bool {
@@ -2202,5 +2218,14 @@ mod tests {
         // A title thread claimed `a` meanwhile: passed over.
         a.queue_state.store(MAKING, Ordering::Relaxed);
         assert_eq!(drained(&mut queue, true), named(&[("c", false), ("b", true)]));
+    }
+
+    #[test]
+    fn default_used_resident_cap_scales_with_vram_budget() {
+        assert_eq!(default_used_resident_cap(None), USED_RESIDENT_CAP);
+        assert_eq!(default_used_resident_cap(Some(8 << 30)), USED_RESIDENT_CAP);
+        assert_eq!(default_used_resident_cap(Some((12 << 30) - 1)), USED_RESIDENT_CAP);
+        assert_eq!(default_used_resident_cap(Some(12 << 30)), USED_RESIDENT_CAP_HIGH_VRAM);
+        assert_eq!(default_used_resident_cap(Some(15 << 30)), USED_RESIDENT_CAP_HIGH_VRAM);
     }
 }
