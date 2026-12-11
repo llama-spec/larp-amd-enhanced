@@ -454,7 +454,7 @@ pub(crate) fn send(host: &crate::host::Host) {
     let now = crate::host::now_us();
     let copy_geom = copy_queue_geometry_tiles();
     let (mut maps, mut unmaps) = (Vec::new(), Vec::new());
-    let (mut geom_maps, mut geom_unmaps) = (Vec::new(), Vec::new());
+    let mut geom_maps = Vec::new();
     // Whether a chunk of the pieces' buffers is among those mapped on the
     // graphics queue (module comment; unneeded when routed on the copy queue).
     let mut geometry_on_graphics = false;
@@ -498,11 +498,10 @@ pub(crate) fn send(host: &crate::host::Host) {
             let Some(k) = e.chunks.remove(&c) else { continue };
             let tiles = (e.chunk / TILE) as u32;
             let op = Op { resource: e.resource.clone(), tile: c * tiles, tiles, heap: None };
-            if copy_geom && e.class == Class::Geometry {
-                geom_unmaps.push(op);
-            } else {
-                unmaps.push(op);
-            }
+            // Always run unmaps inline on the graphics queue: routing unmaps to
+            // the copy queue forces a `GRAPHICS -> COPY -> GRAPHICS` round-trip
+            // fence drain on every chunk eviction while driving fast.
+            unmaps.push(op);
             back.push(k.tiles);
             let class = e.class as usize;
             MAPPED[class].fetch_sub(1, Ordering::Relaxed);
@@ -512,14 +511,9 @@ pub(crate) fn send(host: &crate::host::Host) {
         for id in std::mem::take(dead) {
             let Some(e) = buffers.remove(&id) else { continue };
             let (tiles, class) = ((e.chunk / TILE) as u32, e.class as usize);
-            let to_copy = copy_geom && e.class == Class::Geometry;
             for (c, k) in e.chunks {
                 let op = Op { resource: e.resource.clone(), tile: c * tiles, tiles, heap: None };
-                if to_copy {
-                    geom_unmaps.push(op);
-                } else {
-                    unmaps.push(op);
-                }
+                unmaps.push(op);
                 back.push(k.tiles);
                 MAPPED[class].fetch_sub(1, Ordering::Relaxed);
                 UNMAPS[class].fetch_add(1, Ordering::Relaxed);
@@ -539,9 +533,6 @@ pub(crate) fn send(host: &crate::host::Host) {
     }
     if geometry_on_graphics {
         host.geometry_tiles_sent();
-    }
-    if !geom_unmaps.is_empty() {
-        host.geometry_tiles_copy(true, |queue| update(queue, &mut geom_unmaps));
     }
     if !geom_maps.is_empty() {
         host.geometry_tiles_copy(false, |queue| update(queue, &mut geom_maps));

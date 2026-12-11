@@ -125,6 +125,10 @@ pub(crate) struct Shadow {
     /// up to it at its making and at each range the title announces
     /// written; what shaders write stays in it.
     fed: bool,
+    /// Persistent write-combined mapping of `buffer` when `Shadow::fed_copy`
+    /// is backed by `D3D12_HEAP_TYPE_GPU_UPLOAD` (`LARP_FED_GPU_UPLOAD`, default on).
+    /// Kept separate from `data` so standard upload-shadow refresh paths ignore it.
+    fed_mapped: Option<*mut u8>,
     /// Of the fed heap: the host heap `buffer` is placed over, for buffers
     /// of the same bytes on another element grid ([`Shadow::on_element`]).
     lines: Option<Lines>,
@@ -1853,6 +1857,10 @@ impl Shadow {
     /// owns, a buffer of pieces, and unlike [`Shadow::owned`] also a buffer
     /// object's copy and the fed heap): what a list needs of it is only
     /// that the list holds it ([`Shadow::owned_use`]).
+    pub(crate) fn is_window(&self) -> bool {
+        self.window
+    }
+
     pub(crate) fn only_held(&self) -> bool {
         self.owned
     }
@@ -1957,6 +1965,7 @@ impl Shadow {
             taken: false,
             pieces: false,
             fed: false,
+            fed_mapped: None,
             lines: None,
             uploaded: None,
             readback: None,
@@ -2067,7 +2076,7 @@ impl Shadow {
     /// the copies of memory the GPU owns.
     fn fed_copy(start: u64, len: u64) -> Option<Shadow> {
         let size = len.next_multiple_of(1 << 16);
-        let (buffer, heap) = host()?.uav_buffer_in_heap(crate::hostmem::Pool::FedHeap, size, LEAD)?;
+        let (buffer, heap, mapped) = host()?.fed_uav_buffer_in_heap(crate::hostmem::Pool::FedHeap, size, LEAD)?;
         crate::host::name(&buffer, || format!("the title's graphics heap {start:#x}+{len:#x}, fed in the card's memory"));
         // SAFETY: a live buffer.
         let gpu = unsafe { buffer.GetGPUVirtualAddress() };
@@ -2075,8 +2084,15 @@ impl Shadow {
         *shadow.watched.get_mut() = NOT_WATCHED;
         shadow.owned = true;
         shadow.fed = true;
+        shadow.fed_mapped = mapped;
         shadow.lines = Some(Lines { heap, bytes: size, made: Mutex::new(Vec::new()) });
         Some(shadow)
+    }
+
+    /// Persistent CPU write-combined mapping of the fed graphics heap when backed
+    /// by `D3D12_HEAP_TYPE_GPU_UPLOAD`, or `None` when using the staged `DEFAULT` heap.
+    pub(crate) fn fed_mapped(&self) -> Option<*mut u8> {
+        self.fed_mapped
     }
 
     /// Whether the copy's bytes can be had in a buffer on another element

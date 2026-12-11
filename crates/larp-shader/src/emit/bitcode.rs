@@ -19,6 +19,8 @@ enum TypeDef {
     Int(u32),
     Float,
     Double,
+    /// A 16-bit float (native 16-bit modules only, [`Module::layout`]).
+    Half,
     /// Pointee and address space.
     Ptr(Ty, u32),
     Struct(Option<String>, Vec<Ty>),
@@ -96,6 +98,8 @@ pub(crate) enum Cast {
     FpToSi = 4,
     UiToFp = 5,
     SiToFp = 6,
+    FpTrunc = 7,
+    FpExt = 8,
     Bitcast = 11,
 }
 
@@ -241,6 +245,9 @@ impl Module {
     pub fn double(&mut self) -> Ty {
         self.ty(TypeDef::Double)
     }
+    pub fn half(&mut self) -> Ty {
+        self.ty(TypeDef::Half)
+    }
     pub fn ptr(&mut self, to: Ty) -> Ty {
         self.ty(TypeDef::Ptr(to, 0))
     }
@@ -337,6 +344,22 @@ impl Module {
             let mask = if store { self.int_value(*args.last()?) } else { None };
             Some((name, props, mask))
         })
+    }
+
+    /// The bits of a float constant, also one made as the bitcast of an
+    /// integer constant (a console literal); `None` for anything else.
+    pub fn float_bits(&self, v: V) -> Option<u32> {
+        match v {
+            V::Const(i) => match self.consts[i as usize].1 {
+                Const::Float(bits) => Some(bits),
+                _ => None,
+            },
+            V::Inst(i) => match self.insts[i as usize].op {
+                Op::Cast(Cast::Bitcast, from) => self.int_value(from).map(|x| x as u32),
+                _ => None,
+            },
+            _ => None,
+        }
     }
 
     /// Gives constant `old` the content of `new` (both stay valid).
@@ -934,6 +957,22 @@ impl Module {
         (rpo, preds, idom)
     }
 
+    /// The data layout: a module with 16-bit types uses native 16-bit
+    /// operations (its shader flags say so) and takes their layout, as DXC
+    /// writes it with 16-bit types on; every other module the
+    /// minimum-precision layout.
+    fn layout(&self) -> &'static str {
+        if self
+            .types
+            .iter()
+            .any(|t| matches!(t, TypeDef::Half | TypeDef::Int(16)))
+        {
+            "e-m:e-p:32:32-i1:32-i8:8-i16:16-i32:32-i64:64-f16:16-f32:32-f64:64-n8:16:32:64"
+        } else {
+            "e-m:e-p:32:32-i1:32-i8:32-i16:32-i32:32-i64:64-f16:32-f32:32-f64:64-n8:16:32:64"
+        }
+    }
+
     pub fn write(&self) -> Vec<u8> {
         let mut w = Writer::default();
         w.bytes(b"BC\xC0\xDE");
@@ -968,6 +1007,7 @@ impl Module {
                 TypeDef::Void => w.record(2, &[]),
                 TypeDef::Float => w.record(3, &[]),
                 TypeDef::Double => w.record(4, &[]),
+                TypeDef::Half => w.record(10, &[]),
                 TypeDef::Int(b) => w.record(7, &[u64::from(*b)]),
                 TypeDef::Ptr(p, space) => w.record(8, &[u64::from(p.0), u64::from(*space)]),
                 TypeDef::Array(n, e) => w.record(11, &[u64::from(*n), u64::from(e.0)]),
@@ -992,12 +1032,7 @@ impl Module {
         w.exit();
 
         w.record(2, &chars("dxil-ms-dx"));
-        w.record(
-            3,
-            &chars(
-                "e-m:e-p:32:32-i1:32-i8:32-i16:32-i32:32-i64:64-f16:32-f32:32-f64:64-n8:16:32:64",
-            ),
-        );
+        w.record(3, &chars(self.layout()));
         let first_const = (self.globals.len() + self.funcs.len()) as u64;
         for g in &self.globals {
             // [type, address space << 2 | explicit type | constant, init id
@@ -1705,5 +1740,14 @@ mod tests {
             }
             assert!(!m.write().is_empty());
         }
+    }
+
+    #[test]
+    fn layout_follows_16_bit_types() {
+        let mut m = Module::default();
+        let _ = m.float();
+        assert!(m.layout().ends_with("i16:32-i32:32-i64:64-f16:32-f32:32-f64:64-n8:16:32:64"));
+        let _ = m.half();
+        assert!(m.layout().ends_with("i8:8-i16:16-i32:32-i64:64-f16:16-f32:32-f64:64-n8:16:32:64"));
     }
 }

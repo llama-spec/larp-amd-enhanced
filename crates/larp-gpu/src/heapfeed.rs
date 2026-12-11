@@ -228,6 +228,9 @@ struct Heap {
     end: usize,
     /// Its copy, the fed heap (`Shadow::fed`), which holds the card buffer.
     shadow: Arc<Shadow>,
+    /// Persistent CPU write-combined VRAM mapping when backed by
+    /// `D3D12_HEAP_TYPE_GPU_UPLOAD` (`None` when using staged `DEFAULT` heap).
+    direct: Option<usize>,
 }
 
 /// What the feed holds, under one lock: an announcement takes its bytes and
@@ -308,6 +311,23 @@ static RANGE: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
 
 /// Whether copies are queued (asked at every submission).
 static QUEUED: AtomicBool = AtomicBool::new(false);
+
+/// Whether direct `GPU_UPLOAD` writes landed since the last `flush_direct()`
+/// WC store-buffer fence before `ExecuteCommandLists`.
+static DIRECT_DIRTY: AtomicBool = AtomicBool::new(false);
+
+/// Flushes pending CPU write-combining stores into the `GPU_UPLOAD` fed heap
+/// ahead of `ExecuteCommandLists`.
+pub(crate) fn flush_direct() {
+    if DIRECT_DIRTY.swap(false, Ordering::AcqRel) {
+        #[cfg(target_arch = "x86_64")]
+        // SAFETY: x86-64 SSE2 SFENCE drains CPU write-combining buffers to PCIe
+        // before the GPU command submission reads the fed heap.
+        unsafe {
+            std::arch::x86_64::_mm_sfence();
+        }
+    }
+}
 
 /// Since the last frame line: per [`Event`], copies queued and their bytes;
 /// then ranges refused (in the card's own memory) and their bytes; ranges
@@ -463,6 +483,39 @@ fn no_upload_memory() {
 pub(crate) fn fill(shadow: &Arc<Shadow>) -> bool {
     let (start, len) = shadow.span();
     let (start, end) = (start as usize, (start + len) as usize);
+    if let Some(mapped) = shadow.fed_mapped() {
+        let mut feed = feed();
+        if feed.heap.is_some() {
+            return false;
+        }
+        #[cfg(feature = "diagnostics")]
+        if check_on() {
+            let mut model = vec![0u8; end - start];
+            take(start, model.as_mut_ptr(), end - start);
+            // SAFETY: `mapped` is the persistent GPU_UPLOAD mapping of `len` bytes.
+            unsafe { std::ptr::copy_nonoverlapping(model.as_ptr(), mapped, end - start) };
+            feed.model = Some(model);
+            tracing::debug!(
+                "the fed graphics heap's check (LARP_HEAP_CHECK=1): title memory against what went up, at each flip and at \
+                 each list's submission over the ranges its binds read"
+            );
+        } else {
+            take(start, mapped, end - start);
+        }
+        #[cfg(not(feature = "diagnostics"))]
+        take(start, mapped, end - start);
+        DIRECT_DIRTY.store(true, Ordering::Release);
+        feed.heap = Some(Heap { start, end, shadow: shadow.clone(), direct: Some(mapped as usize) });
+        let _ = FED.set(shadow.clone());
+        RANGE[0].store(start as u64, Ordering::Release);
+        RANGE[1].store(end as u64, Ordering::Release);
+        drop(feed);
+        tracing::info!(
+            "the title's graphics heap {start:#x}+{len:#x}: GPU_UPLOAD direct-mapped in VRAM (zero staging, zero copy_queue; \
+             LARP_FED_GPU_UPLOAD=0 to disable)"
+        );
+        return true;
+    }
     let mut made: Option<Made> = None;
     loop {
         let mut feed = feed();
@@ -500,7 +553,7 @@ pub(crate) fn fill(shadow: &Arc<Shadow>) -> bool {
                  each list's submission over the ranges its binds read"
             );
         }
-        feed.heap = Some(Heap { start, end, shadow: shadow.clone() });
+        feed.heap = Some(Heap { start, end, shadow: shadow.clone(), direct: None });
         // (Before the range: a caller that finds the range finds the copy.)
         let _ = FED.set(shadow.clone());
         RANGE[0].store(start as u64, Ordering::Release);
@@ -604,7 +657,7 @@ pub fn written(address: usize, len: usize, event: Event) {
             count(DROPPED + 1, len as u64);
             return;
         };
-        let (start, from, to) = (heap.start, at.max(heap.start), end.min(heap.end));
+        let (start, from, to, direct) = (heap.start, at.max(heap.start), end.min(heap.end), heap.direct);
         // The range that wants upload memory, and where it begins.
         let mut wanted: Option<(Want, usize)> = None;
         if from < to {
@@ -612,7 +665,22 @@ pub fn written(address: usize, len: usize, event: Event) {
             let mut kept = 0;
             let coalesce = merge_gap().is_some();
             for (a, b) in pieces {
-                let queued_ok = if coalesce {
+                let queued_ok = if let Some(base) = direct {
+                    let dst = (base + (a - start)) as *mut u8;
+                    #[cfg(feature = "diagnostics")]
+                    if let Some(model) = &mut feed.model {
+                        let beside = &mut model[a - start..b - start];
+                        take(a, beside.as_mut_ptr(), b - a);
+                        // SAFETY: `dst` is inside the persistent GPU_UPLOAD mapping of the fed heap.
+                        unsafe { std::ptr::copy_nonoverlapping(beside.as_ptr(), dst, b - a) };
+                    } else {
+                        take(a, dst, b - a);
+                    }
+                    #[cfg(not(feature = "diagnostics"))]
+                    take(a, dst, b - a);
+                    DIRECT_DIRTY.store(true, Ordering::Release);
+                    Ok(())
+                } else if coalesce {
                     feed.queue_ram(start, a, b);
                     Ok(())
                 } else {

@@ -216,6 +216,10 @@ pub const USER_QUAD_MASK: u32 = 0x109;
 pub(crate) mod flags {
     pub const RAW_BUFFERS: u64 = 1 << 4;
     pub const DOUBLES: u64 = 1 << 2;
+    /// 16-bit types present, as native 16-bit operations
+    /// (`crate::emit::OPT_NATIVE_F16`): LowPrecisionPresent and
+    /// UseNativeLowPrecision; `SFI0` Native16BitOps.
+    pub const NATIVE_16BIT: u64 = 1 << 5 | 1 << 23;
     /// ForceEarlyDepthStencil (no `SFI0` bit).
     pub const EARLY_DEPTH: u64 = 1 << 3;
     pub const STENCIL_REF: u64 = 1 << 11;
@@ -468,6 +472,20 @@ impl Shader {
     ) -> V {
         #[cfg(test)]
         record(|| name.to_owned());
+        // An f16's bits widened to f32 (`legacyF16ToF32`) as `fpext half -> float`
+        // when `OPT_F16_WIDEN` is enabled on a host with native 16-bit ops.
+        if opcode == 131
+            && args.len() == 1
+            && self.m.type_of(args[0]) == self.t.i32
+            && super::shader_opt() & super::OPT_F16_WIDEN != 0
+            && super::native_f16()
+        {
+            let (half, i16t) = (self.m.half(), self.m.int(16));
+            let bits = self.m.cast(block, super::bitcode::Cast::Trunc, args[0], i16t);
+            let h = self.m.cast(block, super::bitcode::Cast::Bitcast, bits, half);
+            self.flags |= flags::NATIVE_16BIT;
+            return self.m.cast(block, super::bitcode::Cast::FpExt, h, ret);
+        }
         // A buffer offset or element index stays below 2 GiB of bytes.
         // Offsets the title computes from data wrap to near 2^32 (a record
         // before the first, `(x - 1) * stride`); the console reads zeros
@@ -1194,6 +1212,9 @@ impl Shader {
         }
         if self.flags & flags::RAYTRACING_TIER_1_1 != 0 {
             features |= 0x10_0000;
+        }
+        if self.flags & flags::NATIVE_16BIT != 0 {
+            features |= 0x4_0000;
         }
         let sfi0 = features.to_le_bytes();
         let isg1 = container::signature(&self.inputs, true);

@@ -20,6 +20,27 @@ pub(crate) fn fast_heap_tables() -> bool {
     env_bool(&ON, "LARP_FAST_HEAP_TABLES", "fast heap table cache")
 }
 
+/// Deduplicate and coalesce redundant `D3D12_GLOBAL_BARRIER` entries within a
+/// single title `Barrier()` call (`LARP_BARRIER_DEDUP=0` turns it off).
+#[inline]
+pub(crate) fn barrier_dedup() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    env_bool(&ON, "LARP_BARRIER_DEDUP", "global barrier deduplication")
+}
+
+/// Recording and submission hot-path fast paths: cached `list7` calls without
+/// per-draw COM `QueryInterface`, paired PSO+root keeps under one lock, and
+/// reused thread-local `sent_objects` set (`LARP_DRAW_FAST=0` turns it off).
+#[inline]
+pub(crate) fn draw_fast() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    env_bool(
+        &ON,
+        "LARP_DRAW_FAST",
+        "cached list7 calls, paired keeps, and reused submit set",
+    )
+}
+
 #[inline]
 pub(crate) fn opt_copy_batch() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();

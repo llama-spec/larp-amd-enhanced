@@ -1670,6 +1670,26 @@ extern "system" fn resolve(
                 list.mark_non_state_cmd();
                 list.list
                     .ResolveSubresource(to, dst_sub, from, src_sub, format);
+            } else if crate::perf_flags::draw_fast() {
+                list.mark_non_state_cmd();
+                // The console clips a larger source to the destination (`list7` inherits List1).
+                let rect = RECT {
+                    left: 0,
+                    top: 0,
+                    right: a.Width.min(b.Width) as i32,
+                    bottom: a.Height.min(b.Height) as i32,
+                };
+                list.list7.ResolveSubresourceRegion(
+                    to,
+                    dst_sub,
+                    0,
+                    0,
+                    from,
+                    src_sub,
+                    Some(&rect),
+                    format,
+                    D3D12_RESOLVE_MODE_AVERAGE,
+                );
             } else if let Ok(list1) = list.list.cast::<ID3D12GraphicsCommandList1>() {
                 list.mark_non_state_cmd();
                 // The console clips a larger source to the destination.

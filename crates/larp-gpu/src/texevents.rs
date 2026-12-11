@@ -672,8 +672,9 @@ impl Drop for Hosted {
         by[0].fetch_sub(1, Relaxed);
         by[1].fetch_sub(bytes, Relaxed);
         RETIRED[self.kind].fetch_add(1, Relaxed);
-        // A running submission may still read it.
-        crate::host::retire(texture);
+        // A running submission may still read it; drop D3D12MA resource on
+        // `larp-reaper` instead of stalling the single lander thread.
+        crate::host::retire_release(0, texture);
     }
 }
 
@@ -956,19 +957,25 @@ fn read_late(late: &Late, by_drain: bool) {
     }
 }
 
-/// Hands `late` to the background texture worker pool, started at the first
-/// one (`LARP_TEXTURE_WORKERS`, default 4, clamped 1..=8). Workers run on
-/// unrestricted cores so detiling and D3D12 texture creation during fast
-/// streaming do not stall the submit thread or compete with the V-Cache CCD.
-fn send_late(late: &Arc<Late>) {
-    static POOL: OnceLock<Option<Mutex<std::sync::mpsc::Sender<Arc<Late>>>>> = OnceLock::new();
-    let pool = POOL.get_or_init(|| {
+enum TextureWork {
+    Late(Arc<Late>),
+    PreMake(Arc<Hosted>),
+}
+
+fn texture_pool() -> Option<&'static Mutex<std::sync::mpsc::Sender<TextureWork>>> {
+    static POOL: OnceLock<Option<Mutex<std::sync::mpsc::Sender<TextureWork>>>> = OnceLock::new();
+    POOL.get_or_init(|| {
+        let default_workers = if std::thread::available_parallelism().map_or(0, |n| n.get()) >= 12 {
+            6
+        } else {
+            4
+        };
         let count: usize = std::env::var("LARP_TEXTURE_WORKERS")
             .ok()
             .and_then(|v| v.parse().ok())
-            .unwrap_or(4)
+            .unwrap_or(default_workers)
             .clamp(1, 8);
-        let (send, receive) = std::sync::mpsc::channel::<Arc<Late>>();
+        let (send, receive) = std::sync::mpsc::channel::<TextureWork>();
         let rx = Arc::new(Mutex::new(receive));
         let mut spawned = 0usize;
         for idx in 0..count {
@@ -979,7 +986,10 @@ fn send_late(late: &Arc<Late>) {
                     guard.recv()
                 };
                 match next {
-                    Ok(late) => read_late(&late, false),
+                    Ok(TextureWork::Late(late)) => read_late(&late, false),
+                    Ok(TextureWork::PreMake(hosted)) => {
+                        let _ = hosted.texture(Maker::Thread);
+                    }
                     Err(_) => break,
                 }
             };
@@ -997,9 +1007,36 @@ fn send_late(late: &Arc<Late>) {
             tracing::warn!("texture events: no texture workers started, the drains read the textures' bytes");
             None
         }
-    });
-    if let Some(send) = pool {
-        let _ = send.lock().unwrap_or_else(|e| e.into_inner()).send(late.clone());
+    })
+    .as_ref()
+}
+
+/// Hands `late` to the background texture worker pool, started at the first
+/// one (`LARP_TEXTURE_WORKERS`, default 4 or 6 on 12+ threads, clamped 1..=8).
+/// Workers run on unrestricted cores so detiling and D3D12 texture creation
+/// during fast streaming do not stall the submit thread or compete with the
+/// V-Cache CCD.
+fn send_late(late: &Arc<Late>) {
+    if let Some(send) = texture_pool() {
+        let _ = send
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .send(TextureWork::Late(late.clone()));
+    }
+}
+
+/// Offloads lazy D3D12 placed-texture creation for `hosted` (e.g. `mips`
+/// `Op::Copy` shrink targets) onto the background `larp-textures` worker pool
+/// so `Host::texture_send` on the submit thread hits a warm `OnceLock`.
+pub(crate) fn premake_hosted(hosted: Arc<Hosted>) {
+    if hosted.made().is_some() || hosted.unmade() {
+        return;
+    }
+    if let Some(send) = texture_pool() {
+        let _ = send
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .send(TextureWork::PreMake(hosted));
     }
 }
 
@@ -3631,12 +3668,6 @@ pub(crate) struct Upload {
 unsafe impl Send for Upload {}
 
 impl Upload {
-    /// The upload memory it copies from, to hold until its submission
-    /// finished.
-    pub(crate) fn buffer(&self) -> Option<ID3D12Resource> {
-        self.from.as_ref().map(|(buffer, _, _)| buffer.clone())
-    }
-
     /// The upload buffer, and per subresource of the host texture the
     /// footprint of its bytes in it.
     pub(crate) fn copies(&self) -> Option<(&ID3D12Resource, Vec<(u32, D3D12_PLACED_SUBRESOURCE_FOOTPRINT)>)> {

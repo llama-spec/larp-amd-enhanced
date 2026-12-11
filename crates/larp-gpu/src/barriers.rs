@@ -805,6 +805,71 @@ impl Read {
         self.kept.push(g);
     }
 
+    /// Deduplicates and coalesces redundant `D3D12_GLOBAL_BARRIER` entries within
+    /// a single `Barrier()` call (`LARP_BARRIER_DEDUP`). Because every title buffer
+    /// barrier becomes a global barrier, a single call for N buffers otherwise emits
+    /// redundant duplicate global barriers.
+    fn coalesce_globals(&mut self) {
+        if self.kept.len() <= 1 || !crate::perf_flags::barrier_dedup() {
+            return;
+        }
+        #[inline]
+        fn covers_sync(a: u32, b: u32) -> bool {
+            a == SYNC_ALL || (a & b) == b
+        }
+        #[inline]
+        fn covers_access(a: u32, b: u32) -> bool {
+            a == ACCESS_COMMON || (b != ACCESS_COMMON && (a & b) == b)
+        }
+        #[inline]
+        fn subsumes(a: Global, b: Global) -> bool {
+            covers_sync(a.sync[0], b.sync[0])
+                && covers_sync(a.sync[1], b.sync[1])
+                && covers_access(a.access[0], b.access[0])
+                && covers_access(a.access[1], b.access[1])
+        }
+        let mut out_len = 0usize;
+        for i in 0..self.kept.len() {
+            let g = self.kept[i];
+            let mut handled = false;
+            for j in 0..out_len {
+                let prev = self.kept[j];
+                if subsumes(prev, g) {
+                    handled = true;
+                    break;
+                }
+                if subsumes(g, prev) {
+                    self.kept[j] = g;
+                    handled = true;
+                    break;
+                }
+                if prev.sync == g.sync {
+                    let a0 = if prev.access[0] == ACCESS_COMMON || g.access[0] == ACCESS_COMMON {
+                        ACCESS_COMMON
+                    } else {
+                        prev.access[0] | g.access[0]
+                    };
+                    let a1 = if prev.access[1] == ACCESS_COMMON || g.access[1] == ACCESS_COMMON {
+                        ACCESS_COMMON
+                    } else {
+                        prev.access[1] | g.access[1]
+                    };
+                    let merged = Global { sync: prev.sync, access: [a0, a1] };
+                    if merged.global_takes() {
+                        self.kept[j] = merged;
+                        handled = true;
+                        break;
+                    }
+                }
+            }
+            if !handled {
+                self.kept[out_len] = g;
+                out_len += 1;
+            }
+        }
+        self.kept.truncate(out_len);
+    }
+
     /// One entry of a group: kept, dropped, or made [`FULL`].
     fn take(&mut self, g: Global) {
         if !g.known() {
@@ -1126,6 +1191,7 @@ pub(crate) fn title_groups(list: &HostList, count: u32, groups: *const u8) -> bo
         self::read(count, groups, read);
         read.widen();
         read.host_access();
+        read.coalesce_globals();
         #[cfg(feature = "diagnostics")]
         list.note_op(|| {
             let recorded = if read.kept.is_empty() && read.textures.is_empty() {
@@ -1744,5 +1810,69 @@ mod compute_sanitize_tests {
         assert_eq!(out.layout[1], LAYOUT_GENERIC_READ);
         assert_eq!(out.sync[1], SYNC_COMPUTE_SHADING);
         assert_eq!(out.access[1], ACCESS_SHADER_RESOURCE);
+    }
+
+    #[test]
+    fn coalesce_globals_drops_duplicates_subsumed_and_merges_compatible_sync() {
+        let copy_read = Global {
+            sync: [SYNC_COPY, SYNC_ALL_SHADING],
+            access: [ACCESS_COPY_DEST, ACCESS_SHADER_RESOURCE],
+        };
+        let uav_read = Global {
+            sync: [SYNC_COPY, SYNC_ALL_SHADING],
+            access: [ACCESS_COPY_DEST, ACCESS_UNORDERED_ACCESS],
+        };
+        let weaker = Global {
+            sync: [SYNC_COMPUTE_SHADING, SYNC_ALL_SHADING],
+            access: [ACCESS_UNORDERED_ACCESS, ACCESS_SHADER_RESOURCE],
+        };
+        let stronger = Global {
+            sync: [SYNC_ALL, SYNC_ALL],
+            access: [ACCESS_COMMON, ACCESS_COMMON],
+        };
+        let other_sync = Global {
+            sync: [SYNC_COMPUTE_SHADING, SYNC_EXECUTE_INDIRECT],
+            access: [ACCESS_UNORDERED_ACCESS, ACCESS_INDIRECT_ARGUMENT],
+        };
+
+        let mut merge_only = Read::default();
+        merge_only.kept = vec![copy_read, copy_read, uav_read, other_sync];
+        merge_only.coalesce_globals();
+        assert_eq!(
+            merge_only.kept,
+            vec![
+                Global {
+                    sync: [SYNC_COPY, SYNC_ALL_SHADING],
+                    access: [ACCESS_COPY_DEST, ACCESS_SHADER_RESOURCE | ACCESS_UNORDERED_ACCESS],
+                },
+                other_sync,
+            ]
+        );
+
+        let mut subsume_after = Read::default();
+        subsume_after.kept = vec![weaker, stronger];
+        subsume_after.coalesce_globals();
+        assert_eq!(subsume_after.kept, vec![stronger]);
+
+        let mut subsume_before = Read::default();
+        subsume_before.kept = vec![stronger, copy_read, weaker, other_sync];
+        subsume_before.coalesce_globals();
+        assert_eq!(subsume_before.kept, vec![stronger]);
+    }
+
+    #[test]
+    fn coalesce_globals_preserves_incompatible_same_sync_access_pairs() {
+        let mut r = Read::default();
+        let a = Global {
+            sync: [SYNC_ALL_SHADING, SYNC_ALL_SHADING],
+            access: [ACCESS_DEPTH_STENCIL_WRITE, ACCESS_DEPTH_STENCIL_WRITE],
+        };
+        let b = Global {
+            sync: [SYNC_ALL_SHADING, SYNC_ALL_SHADING],
+            access: [ACCESS_SHADER_RESOURCE, ACCESS_SHADER_RESOURCE],
+        };
+        r.kept = vec![a, b];
+        r.coalesce_globals();
+        assert_eq!(r.kept, vec![a, b]);
     }
 }

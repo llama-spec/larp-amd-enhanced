@@ -817,6 +817,7 @@ pub fn read_into(handle: u64, offset: u64, len: u64) -> *mut u8 {
 /// ([`read_into`]): the change is complete when they have all landed, at
 /// once if there is none.
 pub fn issued(handle: u64) {
+    let mut premake: Vec<Arc<Hosted>> = Vec::new();
     with_mips(|m| {
         if let Err(kind) = mip_record(m, handle).map(|_| ()) {
             return premise(kind, || format!("issued({handle:#x})"));
@@ -826,8 +827,11 @@ pub fn issued(handle: u64) {
             Some(c) => c.issued = true,
             None => return premise(NO_CHANGE, || format!("issued({handle:#x}) with no change open")),
         }
-        advance(&mut m.store, handle, r);
+        advance(&mut m.store, handle, r, &mut premake);
     });
+    for h in premake {
+        crate::texevents::premake_hosted(h);
+    }
 }
 
 /// Whether a read into the handle is still to land (the title's question
@@ -1074,7 +1078,11 @@ pub fn landed(into: Destination, ok: bool) {
         }
         // (Nothing to detile: the change goes on without it.)
         c.open -= 1;
-        advance(&mut m.store, handle, r);
+        let mut premake: Vec<Arc<Hosted>> = Vec::new();
+        advance(&mut m.store, handle, r, &mut premake);
+        for h in premake {
+            crate::texevents::premake_hosted(h);
+        }
         None
     });
     let Some((b, work)) = complete else { return };
@@ -1131,6 +1139,7 @@ pub fn landed(into: Destination, ok: bool) {
     // to its memory with it, which the memory outlives while a request still
     // holds it.
     drop(b);
+    let mut premake: Vec<Arc<Hosted>> = Vec::new();
     with_mips(|m| {
         let Ok(r) = record_in(&mut m.slots, handle) else { return };
         // Queued under the handles' lock, before a completion it allows.
@@ -1147,8 +1156,11 @@ pub fn landed(into: Destination, ok: bool) {
         c.done.extend(d.done);
         c.hashes.extend(d.hashes.into_iter().map(|(piece, hash)| (piece, (hash, origin.0, origin.1))));
         c.open -= 1;
-        advance(&mut m.store, handle, r);
+        advance(&mut m.store, handle, r, &mut premake);
     });
+    for h in premake {
+        crate::texevents::premake_hosted(h);
+    }
 }
 
 /// `D3D12_TEXTURE_DATA_PLACEMENT_ALIGNMENT`.
@@ -1412,6 +1424,11 @@ fn detile(
         }
     }
     if !copies.is_empty() {
+        // Pre-create the D3D12 placed texture here on the background storage
+        // worker (outside the MIPS lock) so Host::texture_send on the single
+        // submit thread hits an already-initialized OnceLock instead of calling
+        // D3D12MA + CreatePlacedResource synchronously while driving fast.
+        let _ = hosted.texture(crate::texevents::Maker::Thread);
         d.upload = Some(Op::Upload { into: hosted.clone(), buffer, copies });
         d.base = data.wrapping_sub(at as usize).cast_const();
     }
@@ -1440,10 +1457,10 @@ fn cpu_image_of(r: &mut Record, shape: &Shape) -> Option<CpuImage> {
 
 /// Completes `r`'s changes that are complete, oldest first: each only once
 /// the one before it is.
-fn advance(store: &mut Store, handle: u64, r: &mut Record) {
+fn advance(store: &mut Store, handle: u64, r: &mut Record, premake: &mut Vec<Arc<Hosted>>) {
     while r.changes.front().is_some_and(|c| c.issued && c.open == 0) {
         let Some(c) = r.changes.pop_front() else { break };
-        complete(store, handle, r, c);
+        complete(store, handle, r, c, premake);
     }
 }
 
@@ -1454,7 +1471,7 @@ fn advance(store: &mut Store, handle: u64, r: &mut Record) {
 /// holds every piece of its levels; the texture shown before is let go
 /// ([`Store::release`]). A change found in the store shows its texture with
 /// no copy (module comment, "Kept textures": the order).
-fn complete(store: &mut Store, handle: u64, r: &mut Record, c: Change) {
+fn complete(store: &mut Store, handle: u64, r: &mut Record, c: Change, premake: &mut Vec<Arc<Hosted>>) {
     let (Some(shape), Some(hosted)) = (c.shape, c.hosted) else { return };
     if c.found {
         let Some(name) = c.name else { return };
@@ -1523,6 +1540,9 @@ fn complete(store: &mut Store, handle: u64, r: &mut Record, c: Change) {
                 add(CARD_COPIES, subresources.len() as u64);
                 add(CARD_BYTES, bytes);
                 if !subresources.is_empty() {
+                    if hosted.made().is_none() && !hosted.unmade() {
+                        premake.push(hosted.clone());
+                    }
                     ops.push(Op::Copy { from: old.clone(), into: hosted.clone(), subresources });
                 }
             }

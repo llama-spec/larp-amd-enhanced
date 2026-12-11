@@ -248,19 +248,105 @@ pub fn join_edges() -> bool {
 /// does).
 pub fn shader_opt() -> u32 {
     static PASSES: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
-    *PASSES.get_or_init(|| parse_shader_opt(std::env::var("LARP_SHADER_OPT").ok().as_deref()))
+    let asked = *PASSES.get_or_init(|| parse_shader_opt(std::env::var("LARP_SHADER_OPT").ok().as_deref()));
+    // A host device without native 16-bit operations drops the native f16 bits
+    // and falls back to exact bit-level rounding.
+    if HOST_NATIVE_16BIT.load(std::sync::atomic::Ordering::Relaxed) == NO {
+        asked & !OPT_F16_MASK
+    } else {
+        asked
+    }
 }
 
-/// `LARP_SHADER_OPT`'s value; every pass when it is unset or
-/// unreadable.
+/// Exact legacy multiply (`0 * anything = 0`) as plain product (diagnostic, not exact).
+pub const OPT_PLAIN_LEGACY_MUL: u32 = 256;
+
+/// Legacy multiply as `ord(a*b, a*b) ? a*b : +0`.
+pub const OPT_SCRUBBED_LEGACY_MUL: u32 = 512;
+
+/// Exact: skip the two-zeros test in `v_max_f32`/`v_min_f32` when one operand is a non-zero constant.
+pub const OPT_MINMAX_CONST: u32 = 1024;
+
+/// Plain FMax/FMin without signed-zero tie-breaking (diagnostic, not exact).
+pub const OPT_PLAIN_MINMAX: u32 = 2048;
+
+/// Exact: `a == b ? (ia &/| ib) : fmax/fmin(a, b)` for float max/min (2 fewer ops than bit test).
+pub const OPT_MINMAX_EQUAL: u32 = 4096;
+
+/// Native 16-bit float conversion (`fptrunc` to DXIL `half`, SM 6.2+ `Native16BitShaderOpsSupported`)
+/// in place of ~40 integer ops per f16 result. Uses bit 13 because `bitcode::opt::LICM` uses bit 7.
+pub const OPT_NATIVE_F16: u32 = 8192;
+
+/// With [`OPT_NATIVE_F16`]: widen `legacyF16ToF32` as `fpext half -> float`.
+pub const OPT_F16_WIDEN: u32 = 32768;
+
+/// Exact, with [`OPT_NATIVE_F16`]: native `half` add/sub/mul (`v_add_f16`, `v_sub_f16`,
+/// `v_subrev_f16`, `v_mul_f16`, packed `add_f16`/`mul_f16`) when MODE rounds to nearest even.
+pub const OPT_F16_OPS: u32 = 65536;
+
+/// Exact, with [`OPT_NATIVE_F16`]: correct `fptrunc` to round-to-nearest-even on hosts whose
+/// `fptrunc` rounds toward zero (AMD RDNA).
+pub const OPT_F16_RNE: u32 = 131072;
+
+const OPT_F16_MASK: u32 = OPT_NATIVE_F16 | OPT_F16_WIDEN | OPT_F16_OPS | OPT_F16_RNE;
+
+const OPT_EXTRA: u32 = OPT_PLAIN_LEGACY_MUL
+    | OPT_SCRUBBED_LEGACY_MUL
+    | OPT_MINMAX_CONST
+    | OPT_PLAIN_MINMAX
+    | OPT_MINMAX_EQUAL
+    | OPT_F16_MASK;
+
+/// Default exact shader optimization mask (all bitcode passes + exact native FP16
+/// ops with RNE correction; `OPT_MINMAX_EQUAL` stays opt-in to avoid RDNA 4 hangs,
+/// and native f16 bits are automatically stripped when `set_host_native_16bit(false)`).
+pub const DEFAULT_SHADER_OPT: u32 =
+    bitcode::opt::ALL | OPT_NATIVE_F16 | OPT_F16_OPS | OPT_F16_RNE;
+
+/// Whether the host device runs native 16-bit operations: 0 = unspecified (offline tool: yes),
+/// 1 = yes, 2 = no.
+static HOST_NATIVE_16BIT: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
+const NO: u8 = 2;
+
+/// Tells the translator whether the host device supports `D3D12_OPTIONS4::Native16BitShaderOpsSupported`,
+/// before the first translation or shader cache key computation.
+pub fn set_host_native_16bit(on: bool) {
+    HOST_NATIVE_16BIT.store(if on { 1 } else { NO }, std::sync::atomic::Ordering::Relaxed);
+}
+
+pub(crate) fn native_f16() -> bool {
+    shader_opt() & OPT_NATIVE_F16 != 0
+}
+
+pub(crate) fn f16_rne() -> bool {
+    shader_opt() & OPT_F16_RNE != 0
+}
+
+pub(crate) fn f16_ops() -> bool {
+    shader_opt() & (OPT_F16_OPS | OPT_NATIVE_F16) == OPT_F16_OPS | OPT_NATIVE_F16
+}
+
+thread_local! {
+    static MINMAX_EQUAL_MADE: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
+}
+
+pub fn take_minmax_equal_made() -> u32 {
+    MINMAX_EQUAL_MADE.with(|made| made.replace(0))
+}
+
+pub(crate) fn count_minmax_equal() {
+    MINMAX_EQUAL_MADE.with(|made| made.set(made.get().saturating_add(1)));
+}
+
+/// `LARP_SHADER_OPT`'s value; [`DEFAULT_SHADER_OPT`] when unset or unreadable.
 fn parse_shader_opt(value: Option<&str>) -> u32 {
     let parsed = value
         .map(str::trim)
-        .and_then(|v| match v.strip_prefix("0x") {
+        .and_then(|v| match v.strip_prefix("0x").or_else(|| v.strip_prefix("0X")) {
             Some(hex) => u32::from_str_radix(hex, 16).ok(),
             None => v.parse().ok(),
         });
-    parsed.map_or(bitcode::opt::ALL, |n| n & bitcode::opt::ALL)
+    parsed.map_or(DEFAULT_SHADER_OPT, |n| n & (bitcode::opt::ALL | OPT_EXTRA))
 }
 
 /// `LARP_SHADER_LOOP_LIMIT`'s value; the default when it is unset,
@@ -1501,5 +1587,31 @@ mod no_live_quads_tests {
                 assert_eq!(asked.key(amd).is_some(), takes_some, "{value:?} amd={amd}");
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod opt_bits_tests {
+    use super::*;
+
+    #[test]
+    fn shader_opt_bits_do_not_overlap_and_parse_cleanly() {
+        assert_eq!(bitcode::opt::ALL & OPT_EXTRA, 0);
+        assert_eq!(parse_shader_opt(None), DEFAULT_SHADER_OPT);
+        assert_eq!(DEFAULT_SHADER_OPT, 0x320ff);
+        assert_eq!(parse_shader_opt(Some("0xff")), bitcode::opt::ALL);
+        assert_eq!(parse_shader_opt(Some("255")), bitcode::opt::ALL);
+        assert_eq!(
+            parse_shader_opt(Some("0x330ff")),
+            bitcode::opt::ALL | OPT_MINMAX_EQUAL | OPT_NATIVE_F16 | OPT_F16_OPS | OPT_F16_RNE
+        );
+        assert_eq!(
+            parse_shader_opt(Some("0x1c00")),
+            OPT_MINMAX_CONST | OPT_PLAIN_MINMAX | OPT_MINMAX_EQUAL
+        );
+        assert_eq!(
+            parse_shader_opt(Some("0xffffffff")),
+            bitcode::opt::ALL | OPT_EXTRA
+        );
     }
 }

@@ -22,16 +22,17 @@ const PLACE_COUNT: usize = 26;
 static PLACE_US: [AtomicU64; PLACE_COUNT] = [const { AtomicU64::new(0) }; PLACE_COUNT];
 static PLACE_CALLS: [AtomicU64; PLACE_COUNT] = [const { AtomicU64::new(0) }; PLACE_COUNT];
 
-const SUB_COUNT: usize = 10;
+const SUB_COUNT: usize = 16;
 static SUB_US: [AtomicU64; SUB_COUNT] = [const { AtomicU64::new(0) }; SUB_COUNT];
 static SUB_CALLS: [AtomicU64; SUB_COUNT] = [const { AtomicU64::new(0) }; SUB_COUNT];
 const SUB_NAMES: [&str; SUB_COUNT] = [
-    "mips_send", "tex_drain", "tex_mirror", "copy_send", "sparse_send", "readback_up",
+    "mips_take", "tex_rec", "tex_mirror", "copy_send", "sparse_send", "readback_up",
     "copy_trim", "copy_open", "copy_rec", "copy_exec",
+    "mips_rec", "mips_remake", "tex_take", "tex_prep", "tex_mirrors", "tex_linger",
 ];
 
-pub(crate) const SUB_MIPS_SEND: usize = 0;
-pub(crate) const SUB_TEX_DRAIN: usize = 1;
+pub(crate) const SUB_MIPS_TAKE: usize = 0;
+pub(crate) const SUB_TEX_REC: usize = 1;
 pub(crate) const SUB_TEX_MIRROR: usize = 2;
 pub(crate) const SUB_COPY_SEND: usize = 3;
 pub(crate) const SUB_SPARSE_SEND: usize = 4;
@@ -40,6 +41,12 @@ pub(crate) const SUB_COPY_TRIM: usize = 6;
 pub(crate) const SUB_COPY_OPEN: usize = 7;
 pub(crate) const SUB_COPY_REC: usize = 8;
 pub(crate) const SUB_COPY_EXEC: usize = 9;
+pub(crate) const SUB_MIPS_REC: usize = 10;
+pub(crate) const SUB_MIPS_REMAKE: usize = 11;
+pub(crate) const SUB_TEX_TAKE: usize = 12;
+pub(crate) const SUB_TEX_PREP: usize = 13;
+pub(crate) const SUB_TEX_MIRRORS: usize = 14;
+pub(crate) const SUB_TEX_LINGER: usize = 15;
 
 pub(crate) struct SubGuard(Option<(usize, Instant)>);
 
@@ -59,7 +66,7 @@ impl Drop for SubGuard {
 }
 
 #[inline]
-fn profile_on() -> bool {
+pub(crate) fn profile_on() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| {
         std::env::var_os("LARP_SUBMIT_PROFILE")
