@@ -21,8 +21,8 @@
 //! under them, whichever thread recorded, submitted or landed them.
 
 use std::cell::RefCell;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
-use std::sync::{Arc, Mutex};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering::Relaxed};
+use std::sync::{Arc, Condvar, Mutex, Once};
 
 use windows::Win32::Graphics::Direct3D12::*;
 
@@ -107,8 +107,12 @@ fn lock(pooled: &Pooled) -> std::sync::MutexGuard<'_, State> {
 
 /// Allocators reset, with no list recorded from them, by kind.
 static FREE: Mutex<[Vec<Arc<Pooled>>; 3]> = Mutex::new([Vec::new(), Vec::new(), Vec::new()]);
+static FREE_LEN: [AtomicUsize; 3] = [const { AtomicUsize::new(0) }; 3];
+static TO_RESET: Mutex<Vec<Arc<Pooled>>> = Mutex::new(Vec::new());
+static RESET_WAKE: Condvar = Condvar::new();
+static RESET_WORKER: Once = Once::new();
 
-/// Maximum reset command allocators kept warm per kind (DIRECT / COPY) so bursts
+/// Maximum reset command allocators kept warm per kind (DIRECT / COPY / COMPUTE) so bursts
 /// do not retain hundreds of heavyweight native command heaps in RAM forever.
 const MAX_FREE_ALLOCATORS: usize = 32;
 
@@ -126,23 +130,101 @@ fn trim_pool_to<T>(pool: &mut Vec<T>, max: usize) -> Vec<T> {
     drained
 }
 
+fn push_reset_allocator(pooled: Arc<Pooled>) {
+    let kind = pooled.kind;
+    let excess = {
+        let mut free = FREE.lock().unwrap_or_else(|e| e.into_inner());
+        free[kind].push(pooled);
+        let excess = trim_pool_to(&mut free[kind], MAX_FREE_ALLOCATORS);
+        FREE_LEN[kind].store(free[kind].len(), Relaxed);
+        excess
+    };
+    drop(excess);
+}
+
+fn ensure_reset_worker() {
+    RESET_WORKER.call_once(|| {
+        let _ = std::thread::Builder::new()
+            .name("larp-alloc-reset".into())
+            .spawn(|| loop {
+                let batch = {
+                    let mut q = TO_RESET.lock().unwrap_or_else(|e| e.into_inner());
+                    while q.is_empty() {
+                        q = RESET_WAKE.wait(q).unwrap_or_else(|e| e.into_inner());
+                    }
+                    std::mem::take(&mut *q)
+                };
+                for pooled in batch {
+                    // SAFETY: every list recorded from it since its reset gave its lease back.
+                    if let Err(e) = unsafe { pooled.allocator.Reset() } {
+                        crate::host::fail(format_args!("a command allocator did not reset ({e})"));
+                    }
+                    COUNTS[RESET].fetch_add(1, Relaxed);
+                    push_reset_allocator(pooled);
+                }
+            });
+    });
+}
+
+thread_local! {
+    static BATCH_RESET: RefCell<Option<Vec<Arc<Pooled>>>> = const { RefCell::new(None) };
+}
+
+/// Drops `leases`, deferring `Reset()` of eligible allocators to `larp-alloc-reset`
+/// under a single `TO_RESET` lock and wakeup.
+pub(crate) fn drop_leases_batch(leases: Vec<Lease>) {
+    if leases.is_empty() {
+        return;
+    }
+    struct Guard;
+    impl Drop for Guard {
+        fn drop(&mut self) {
+            let pending = BATCH_RESET.with_borrow_mut(|slot| slot.take().unwrap_or_default());
+            if !pending.is_empty() {
+                ensure_reset_worker();
+                TO_RESET.lock().unwrap_or_else(|e| e.into_inner()).extend(pending);
+                RESET_WAKE.notify_one();
+            }
+        }
+    }
+    BATCH_RESET.with_borrow_mut(|slot| {
+        if slot.is_none() {
+            *slot = Some(Vec::with_capacity(leases.len()));
+        }
+    });
+    let _guard = Guard;
+    drop(leases);
+}
+
 /// Resets an allocator no lease and no thread holds and keeps it for reuse up
 /// to [`MAX_FREE_ALLOCATORS`] per kind, releasing excess allocators back to D3D12.
-/// (Nothing else can reach it: no thread takes it, no list is on it.)
+/// Offloads `Reset()` onto `larp-alloc-reset` whenever warm allocators are already
+/// pooled for `kind`.
 fn free(pooled: Arc<Pooled>) {
+    let kind = pooled.kind;
+    if FREE_LEN[kind].load(Relaxed) >= 2 {
+        let returned = BATCH_RESET.with_borrow_mut(|slot| match slot.as_mut() {
+            Some(v) => {
+                v.push(pooled);
+                None
+            }
+            None => Some(pooled),
+        });
+        let Some(pooled) = returned else {
+            return;
+        };
+        ensure_reset_worker();
+        TO_RESET.lock().unwrap_or_else(|e| e.into_inner()).push(pooled);
+        RESET_WAKE.notify_one();
+        return;
+    }
     // SAFETY: every list recorded from it since its reset gave its lease
     // back: none is recording, and none the card may still run.
     if let Err(e) = unsafe { pooled.allocator.Reset() } {
         crate::host::fail(format_args!("a command allocator did not reset ({e})"));
     }
     COUNTS[RESET].fetch_add(1, Relaxed);
-    let kind = pooled.kind;
-    let excess = {
-        let mut free = FREE.lock().unwrap_or_else(|e| e.into_inner());
-        free[kind].push(pooled);
-        trim_pool_to(&mut free[kind], MAX_FREE_ALLOCATORS)
-    };
-    drop(excess);
+    push_reset_allocator(pooled);
 }
 
 /// Trims pooled reset command allocators down to `keep` per kind under RAM pressure.
@@ -153,6 +235,9 @@ pub(crate) fn trim_free(keep: usize) {
         let mut out = trim_pool_to(&mut free[DIRECT], keep);
         out.extend(trim_pool_to(&mut free[COPY], keep));
         out.extend(trim_pool_to(&mut free[COMPUTE], keep));
+        FREE_LEN[DIRECT].store(free[DIRECT].len(), Relaxed);
+        FREE_LEN[COPY].store(free[COPY].len(), Relaxed);
+        FREE_LEN[COMPUTE].store(free[COMPUTE].len(), Relaxed);
         out
     };
     drop(excess);
@@ -168,12 +253,14 @@ impl Taken {
     /// The frame moved on (or the thread ends): its allocators take no
     /// more lists, and those with no lease out are reset.
     fn let_go(&mut self) {
-        for pooled in self.by_kind.iter_mut().flat_map(std::mem::take) {
-            let mut state = lock(&pooled);
-            state.taken = false;
-            if state.leases == 0 {
-                drop(state);
-                free(pooled);
+        for kind in &mut self.by_kind {
+            for pooled in kind.drain(..) {
+                let mut state = lock(&pooled);
+                state.taken = false;
+                if state.leases == 0 {
+                    drop(state);
+                    free(pooled);
+                }
             }
         }
     }
@@ -245,7 +332,14 @@ fn claim(pooled: &Pooled, frame: u64) -> bool {
 /// A reset allocator of `kind`, kept or made, taken by a thread (`taken`)
 /// or by one list alone.
 fn take(kind: usize, taken: bool) -> windows::core::Result<Arc<Pooled>> {
-    let kept = FREE.lock().unwrap_or_else(|e| e.into_inner())[kind].pop();
+    let kept = {
+        let mut free = FREE.lock().unwrap_or_else(|e| e.into_inner());
+        let p = free[kind].pop();
+        if p.is_some() {
+            FREE_LEN[kind].store(free[kind].len(), Relaxed);
+        }
+        p
+    };
     let pooled = match kept {
         Some(p) => p,
         None => {

@@ -184,7 +184,9 @@ fn take(device: &ID3D12Device, kind: Kind, len: u64) -> Option<(ID3D12Heap, usiz
     };
     let mut heap: Option<ID3D12Heap> = None;
     // SAFETY: plain creation.
+    let creating = std::time::Instant::now();
     let made = unsafe { device.CreateHeap(&desc, &mut heap) };
+    crate::texheap::note_slow("a heap of the layer's pools made", creating, desc.SizeInBytes);
     let Some(heap) = made.ok().and(heap) else {
         let mut pools = pools();
         let pool = &mut pools[kind as usize];

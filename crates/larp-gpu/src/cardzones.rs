@@ -111,7 +111,7 @@ pub(crate) fn times() -> bool {
 
 /// Whether lists take timestamps at all in this run.
 #[inline(always)]
-fn on() -> bool {
+pub(crate) fn on() -> bool {
     larp_tracy::ON || times()
 }
 

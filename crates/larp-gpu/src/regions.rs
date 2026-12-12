@@ -776,6 +776,75 @@ fn own(base: usize, len: usize, kind: u32, flags: u64, protect: u32, title_place
     if title_placed && (kind, flags, protect) != POOL {
         return;
     }
+    if (kind, flags, protect) == POOL {
+        // The earlier pool's ranges, before this reservation gives them
+        // back: the next pool may lie at other addresses.
+        let earlier = pool_ranges();
+        own_locked(base, len, kind, flags, protect);
+        // With no lock of the reservations' held: whatever host copies the
+        // title's objects of the earlier pool (at its addresses or these)
+        // still have are let go (`pool_replaced`).
+        let mut ranges = earlier;
+        ranges.push((base, base + len));
+        pool_replaced(&ranges);
+        return;
+    }
+    own_locked(base, len, kind, flags, protect);
+}
+
+/// Whether host copies of the alias pool's objects from an earlier
+/// placement are let go when the title places the pool again
+/// (`LARP_POOL_EVICT=0` keeps them, as before).
+fn pool_evict() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        !matches!(std::env::var("LARP_POOL_EVICT").as_deref().map(str::trim), Ok("0" | "off" | "false"))
+    })
+}
+
+/// The title reserved its alias pool at `[from, to)` again (a frame reset:
+/// an upscaler or resolution change). Every title object at those
+/// addresses was made for the earlier placement, whose pages are gone: the
+/// title makes the next pool's objects after this. Their host copies
+/// (textures, the copies of buffers, the textures made for placed views)
+/// were placed in the earlier layout's heaps (`crate::poolheap`), each of
+/// which lives while one resource in it does: kept, every placement left
+/// its ~1.2 GB of heaps on the card (`prof-v55-cardtimes.log`: alias pool
+/// 1,339 -> 5,053 MB over three switches, then over budget and paging).
+/// Let go here, retired past running submissions; an object used again
+/// gets a new host copy at its next use.
+fn pool_replaced(ranges: &[(usize, usize)]) {
+    // The first placement has nothing before it.
+    if pool_placements() <= 1 || !pool_evict() {
+        return;
+    }
+    let mut ranges = ranges.to_vec();
+    ranges.sort_unstable();
+    ranges.dedup();
+    let (mut textures, mut texture_bytes, mut objects, mut buffers, mut buffer_bytes) = (0, 0, 0, 0, 0);
+    for &(from, to) in &ranges {
+        let [n, bytes, seen] = crate::resource::pool_replaced(from, to);
+        textures += n;
+        texture_bytes += bytes;
+        objects += seen;
+        let [n, bytes] = crate::shadow::pool_replaced(from as u64, to as u64);
+        buffers += n;
+        buffer_bytes += bytes;
+    }
+    let ranges: Vec<String> = ranges.iter().map(|(s, e)| format!("{s:#x}+{:#x}", e - s)).collect();
+    tracing::info!(
+        placement = pool_placements(),
+        ranges = ?ranges,
+        texture_objects = objects,
+        textures,
+        texture_mb = texture_bytes >> 20,
+        buffers,
+        buffer_mb = buffer_bytes >> 20,
+        "alias pool: placed again; host copies of the earlier placement's objects let go (LARP_POOL_EVICT)"
+    );
+}
+
+fn own_locked(base: usize, len: usize, kind: u32, flags: u64, protect: u32) {
     let mut owned = OWNED.write().unwrap_or_else(|e| e.into_inner());
     let end = base + len;
     if (kind, flags, protect) == POOL {

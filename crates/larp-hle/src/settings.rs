@@ -194,7 +194,10 @@ fn parse(s: &Setting, value: &str) -> Option<Pick> {
     if let Some(i) = s
         .choices
         .iter()
-        .position(|c| c.text.eq_ignore_ascii_case(value))
+        .position(|c| {
+            c.text.eq_ignore_ascii_case(value)
+                || (value.contains('_') && c.text.eq_ignore_ascii_case(&value.replace('_', " ")))
+        })
     {
         return Some(Some(i));
     }
@@ -339,6 +342,7 @@ fn display_choice(target: Target, text: &str) -> String {
         "high" => Some("menu.choice.high"),
         "ultra" => Some("menu.choice.ultra"),
         "native" => Some("menu.choice.native"),
+        "ultra quality" => Some("menu.choice.ultra_quality"),
         "quality" => Some("menu.choice.quality"),
         "balanced" => Some("menu.choice.balanced"),
         "performance" => Some("menu.choice.performance"),
@@ -927,5 +931,17 @@ mod tests {
         assert_eq!(parse(s, "0"), Some(Some(0)));
         assert_eq!(parse(s, "1"), Some(Some(1)));
         assert_eq!(parse(s, "boost"), None);
+    }
+
+    #[test]
+    fn upscaler_mode_supports_ultra_quality_by_space_underscore_or_ratio() {
+        let s = SETTINGS.iter().find(|s| s.key == "upscaler_mode").expect("upscaler_mode option");
+        assert_eq!(parse(s, "native"), Some(Some(0)));
+        assert_eq!(parse(s, "ultra quality"), Some(Some(1)));
+        assert_eq!(parse(s, "ultra_quality"), Some(Some(1)));
+        assert_eq!(parse(s, "0.7667"), Some(Some(1)));
+        assert_eq!(parse(s, "quality"), Some(Some(2)));
+        assert_eq!(parse(s, "ultra_performance"), Some(Some(5)));
+        assert_eq!(display_choice(Target::UpscalerScale, "ultra quality"), "ultra quality");
     }
 }

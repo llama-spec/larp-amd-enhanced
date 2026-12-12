@@ -1300,4 +1300,89 @@ mod gpu {
             assert_eq!(ops.iter().filter(|o| *o == name).count(), 1, "{ops:?}");
         }
     }
+
+    /// VOP3P `op vdst, src0, src1, src2` with default packed half selection (`opsel=0`, `opsel_hi=0b111`).
+    const fn vop3p(op: u16, vdst: u8, src0: u16, src1: u16, src2: u16, clamp: bool) -> [u32; 2] {
+        [
+            0x33 << 26 | (op as u32) << 16 | (clamp as u32) << 15 | 1 << 14 | vdst as u32,
+            0b11 << 27 | (src2 as u32 & 0x1FF) << 18 | (src1 as u32 & 0x1FF) << 9 | (src0 as u32 & 0x1FF),
+        ]
+    }
+
+    /// VOP3 `op vdst, src0, src1, src2`.
+    const fn vop3(op: u16, vdst: u8, src0: u16, src1: u16, src2: u16, clamp: bool) -> [u32; 2] {
+        [
+            0x35 << 26 | (op as u32) << 16 | (clamp as u32) << 15 | vdst as u32,
+            (src2 as u32 & 0x1FF) << 18 | (src1 as u32 & 0x1FF) << 9 | (src0 as u32 & 0x1FF),
+        ]
+    }
+
+    /// VOP2 `op vdst, src0, vsrc1`.
+    const fn vop2(op: u8, vdst: u8, src0: u16, vsrc1: u8) -> u32 {
+        (op as u32) << 25 | (vdst as u32) << 17 | (vsrc1 as u32) << 9 | (src0 as u32 & 0x1FF)
+    }
+
+    /// Native DXIL SM 6.2 `half` lowering (`tertiary.f16` FMad, `binary.f16` FMax/FMin,
+    /// `unary.f16` Sqrt/Saturate, and packed `v_pk_fma_f16` / `v_pk_max_f16`) compiles
+    /// and executes accurately on a native-16-bit D3D12 hardware adapter.
+    #[test]
+    fn native_f16_fma_minmax_unary_and_clamp_execute_on_gpu() {
+        let Ok(host) = Host::new() else {
+            return;
+        };
+        let mut o4 = D3D12_FEATURE_DATA_D3D12_OPTIONS4::default();
+        let native16 = unsafe {
+            host.device.CheckFeatureSupport(
+                D3D12_FEATURE_D3D12_OPTIONS4,
+                (&raw mut o4).cast(),
+                size_of_val(&o4) as u32,
+            )
+        }
+        .is_ok()
+            && o4.Native16BitShaderOpsSupported.as_bool();
+        if !native16 {
+            return;
+        }
+        // 1) Packed v_pk_fma_f16 v0, v1, v2, v3:
+        //    lo: 2.0h * 4.0h + 1.0h = 9.0h (0x4880), hi: 3.0h * 5.0h + (-1.0h) = 14.0h (0x4B00)
+        let pk_fma_body = vop3p(0x00E, 0, vgpr(1), vgpr(2), vgpr(3), false);
+        let (pk_fma_shader, pk_fma_ops) = super::super::shader::recording(|| build_valu_cs(&pk_fma_body));
+        assert!(
+            pk_fma_ops.iter().any(|o| o == "tertiary.f16"),
+            "expected native tertiary.f16 in {pk_fma_ops:?}"
+        );
+        let got = run(&host, &pk_fma_shader, &[[0x4200_4000, 0x4500_4400, 0xBC00_3C00, 0]], None)
+            .expect("v_pk_fma_f16 on GPU");
+        assert_eq!(got, vec![0x4B00_4880], "v_pk_fma_f16 result mismatch");
+
+        // 2) Scalar v_fma_f16 v0, v1, v2, v3 with clamp=1 (saturate to [0, 1]):
+        //    case 0: 0.5*0.5 + 0.25 = 0.5h (0x3800); case 1: 2.0*2.0 + 1.0 -> 1.0h (0x3C00)
+        let fma_clamp_body = vop3(0x34B, 0, vgpr(1), vgpr(2), vgpr(3), true);
+        let (fma_clamp_shader, fma_clamp_ops) = super::super::shader::recording(|| build_valu_cs(&fma_clamp_body));
+        assert!(
+            fma_clamp_ops.iter().any(|o| o == "tertiary.f16") && fma_clamp_ops.iter().any(|o| o == "unary.f16"),
+            "expected native tertiary.f16 + unary.f16(saturate) in {fma_clamp_ops:?}"
+        );
+        let got = run(
+            &host,
+            &fma_clamp_shader,
+            &[[0x3800, 0x3800, 0x3400, 0], [0x4000, 0x4000, 0x3C00, 0]],
+            None,
+        )
+        .expect("v_fma_f16 clamp on GPU");
+        assert_eq!(got[0] & 0xFFFF, 0x3800);
+        assert_eq!(got[1] & 0xFFFF, 0x3C00);
+
+        // 3) Scalar v_max_f16 v0, v1, v2 (binary.f16) + v_sqrt_f16 v0, v0 (unary.f16):
+        //    max(4.0h, 9.0h) = 9.0h -> sqrt(9.0h) = 3.0h (0x4200)
+        let max_sqrt_body = [vop2(0x39, 0, vgpr(1), 2), vop1(0x55, 0, vgpr(0))];
+        let (max_sqrt_shader, max_sqrt_ops) = super::super::shader::recording(|| build_valu_cs(&max_sqrt_body));
+        assert!(
+            max_sqrt_ops.iter().any(|o| o == "binary.f16") && max_sqrt_ops.iter().any(|o| o == "unary.f16"),
+            "expected native binary.f16 + unary.f16 in {max_sqrt_ops:?}"
+        );
+        let got = run(&host, &max_sqrt_shader, &[[0x4400, 0x4880, 0, 0]], None)
+            .expect("v_max_f16 + v_sqrt_f16 on GPU");
+        assert_eq!(got[0] & 0xFFFF, 0x4200);
+    }
 }

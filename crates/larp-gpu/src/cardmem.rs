@@ -180,7 +180,10 @@ fn look() -> (Option<Figures>, u64) {
         return (l.figures, l.heaps);
     }
     let asked = ASKED.load(Relaxed);
-    l.figures = crate::host::host().and_then(|h| h.video_memory()).map(|[system, used, ..]| Figures {
+    let asking = Instant::now();
+    let asked_figures = crate::host::host().and_then(|h| h.video_memory());
+    crate::texheap::note_slow("the card memory figures asked of the system", asking, 0);
+    l.figures = asked_figures.map(|[system, used, ..]| Figures {
         budget: if asked == 0 { system } else { system.min(asked) },
         system,
         used,
@@ -224,10 +227,14 @@ fn look() -> (Option<Figures>, u64) {
     (figures, heaps)
 }
 
-/// Maximum empty heaps kept per streamed-texture pool (`<= 12` blocks:
-/// `<= 768 MiB` at `64 MiB` blocks, `<= 384 MiB` at `32 MiB` blocks), scaled
-/// down dynamically as target headroom shrinks.
-pub(crate) const SPARES_ROOM: usize = 12;
+/// Maximum empty heaps kept per streamed-texture pool (`<= 6` blocks:
+/// `<= 384 MiB` at `64 MiB` blocks, `<= 192 MiB` at `32 MiB` blocks), scaled
+/// down dynamically as target headroom shrinks. Keeping this lean prevents
+/// ~1 GiB of idle empty heaps from accumulating over long sessions on 16 GB cards.
+/// Six, not four: a streaming burst of 300 to 600 MB in half a minute ran past
+/// four spares and made heaps mid-frame, and twice in two runs the texture
+/// sends stood 1.5 s then (reached only with 12 blocks of headroom or more).
+pub(crate) const SPARES_ROOM: usize = 6;
 /// Minimum empty heaps kept per pool when use exceeds target, headroom is
 /// tight, or the system reports no figures.
 pub(crate) const SPARES_TIGHT: usize = 2;
@@ -538,11 +545,36 @@ pub(crate) fn share_pool() -> bool {
     })
 }
 
+/// Whether small host buffer copies (`<= 192 KiB`) are packed into shared
+/// 256 KiB heaps (`crate::copyheaps`) on AMD GPUs whose DXGI budget is under
+/// [`SHARE_UNDER`], avoiding AMD's 256 KiB per-committed-buffer allocation
+/// granularity. Overrideable with `LARP_PACK_COPIES=1` or `0`.
+pub(crate) fn pack_copies() -> bool {
+    static ASKED: std::sync::LazyLock<Option<bool>> =
+        std::sync::LazyLock::new(|| match std::env::var("LARP_PACK_COPIES").as_deref() {
+            Ok("1") => Some(true),
+            Ok("0") => Some(false),
+            _ => None,
+        });
+    static BY_CARD: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    ASKED.unwrap_or_else(|| match BY_CARD.get() {
+        Some(&pack) => pack,
+        None => figures().is_some_and(|f| {
+            *BY_CARD.get_or_init(|| packs_on(crate::host::host().is_some_and(|h| h.is_amd()), f.budget))
+        }),
+    })
+}
+
+fn packs_on(amd: bool, budget: u64) -> bool {
+    amd && budget < SHARE_UNDER
+}
+
 /// The budget under which the alias pool's host copies share memory
-/// ([`share_pool`]): 10-12 GB cards (~10.5 GiB DXGI budget) share host
-/// copies to reclaim ~600-1,170 MiB of duplicate VRAM while 16 GB+ cards
-/// keep separate copies.
-const SHARE_UNDER: u64 = 12 << 30;
+/// ([`share_pool`]) and AMD small copies pack into 256 KiB heaps
+/// ([`pack_copies`]): covers up to 16 GB cards (e.g. RX 9070 XT ~12.5-15 GiB
+/// DXGI budget), reclaiming ~0.65-2+ GB of duplicate render-target VRAM at
+/// 4K Ultra Quality / Quality with no frame-rate penalty.
+const SHARE_UNDER: u64 = 17 << 30;
 
 /// The bytes [`may_place`] allowed since the last look at the system.
 static PLACED_SINCE: AtomicU64 = AtomicU64::new(0);
@@ -628,4 +660,21 @@ pub(crate) fn line(a: &crate::hostmem::Account, kept: u64) -> String {
         c[PLACED_SMALL],
         mb(c[PLACED_SMALL_SAVED]),
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn share_under_covers_16gb_cards_and_packs_only_on_amd() {
+        const GIB: u64 = 1 << 30;
+        assert!(12 * GIB + (512 << 20) < SHARE_UNDER);
+        assert!(16 * GIB < SHARE_UNDER);
+        assert!(17 * GIB >= SHARE_UNDER);
+        assert!(packs_on(true, 12 * GIB + (512 << 20)));
+        assert!(packs_on(true, SHARE_UNDER - 1));
+        assert!(!packs_on(true, SHARE_UNDER));
+        assert!(!packs_on(false, 8 * GIB));
+    }
 }

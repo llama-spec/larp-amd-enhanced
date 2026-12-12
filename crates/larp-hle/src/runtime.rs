@@ -187,16 +187,55 @@ pub fn title() -> Title {
 /// a desktop process waits in 15.6 ms ticks unless it asks for finer ones,
 /// and Windows 11 drops that request while the window is hidden unless the
 /// process opts out. Process-wide, for the whole run.
+/// Default sub-millisecond Windows timer tick (500 us) requested via
+/// `NtSetTimerResolution`, reducing short-wait wake jitter on title threads.
+const DEFAULT_TIMER_RES_US: u32 = 500;
+
+/// Parses `LARP_TIMER_RES_US` into 100 ns units for `NtSetTimerResolution`.
+/// Defaults to [`DEFAULT_TIMER_RES_US`] (500 us); set `0`/`off` to disable.
+/// Non-zero values are clamped to `500..=1000` us.
+fn parse_timer_res_100ns(raw: Option<&str>) -> Option<u32> {
+    let Some(raw) = raw else {
+        return Some(DEFAULT_TIMER_RES_US * 10);
+    };
+    let trimmed = raw.trim();
+    if trimmed.is_empty()
+        || trimmed == "0"
+        || trimmed.eq_ignore_ascii_case("off")
+        || trimmed.eq_ignore_ascii_case("false")
+    {
+        return None;
+    }
+    let us = trimmed.parse::<u32>().ok()?;
+    if us == 0 {
+        return None;
+    }
+    Some(us.clamp(500, 1000) * 10)
+}
+
+fn requested_timer_res_100ns() -> Option<u32> {
+    let raw = std::env::var("LARP_TIMER_RES_US").ok();
+    parse_timer_res_100ns(raw.as_deref())
+}
+
 pub fn use_console_timers() {
     use windows_sys::Win32::Media::timeBeginPeriod;
+    use windows_sys::Win32::System::LibraryLoader::{GetModuleHandleA, GetProcAddress};
     use windows_sys::Win32::System::Threading::{
         GetCurrentProcess, PROCESS_POWER_THROTTLING_CURRENT_VERSION,
+        PROCESS_POWER_THROTTLING_EXECUTION_SPEED,
         PROCESS_POWER_THROTTLING_IGNORE_TIMER_RESOLUTION, PROCESS_POWER_THROTTLING_STATE,
         ProcessPowerThrottling, SetProcessInformation,
     };
+    let desired_100ns = requested_timer_res_100ns();
+    // Always opt out of Windows 11 EcoQoS / execution-speed throttling as well as
+    // timer-resolution throttling so background/worker threads never drop into
+    // efficiency-throttled clocks on dual-CCD CPUs.
+    let control =
+        PROCESS_POWER_THROTTLING_IGNORE_TIMER_RESOLUTION | PROCESS_POWER_THROTTLING_EXECUTION_SPEED;
     let keep = PROCESS_POWER_THROTTLING_STATE {
         Version: PROCESS_POWER_THROTTLING_CURRENT_VERSION,
-        ControlMask: PROCESS_POWER_THROTTLING_IGNORE_TIMER_RESOLUTION,
+        ControlMask: control,
         StateMask: 0,
     };
     // SAFETY: plain process settings; `keep` outlives the call.
@@ -208,5 +247,39 @@ pub fn use_console_timers() {
             size_of_val(&keep) as u32,
         );
         timeBeginPeriod(1);
+        if let Some(desired) = desired_100ns {
+            type NtSetTimerResolutionFn = unsafe extern "system" fn(u32, u8, *mut u32) -> i32;
+            let ntdll = GetModuleHandleA(c"ntdll.dll".as_ptr().cast());
+            if !ntdll.is_null()
+                && let Some(proc) = GetProcAddress(ntdll, c"NtSetTimerResolution".as_ptr().cast())
+            {
+                let set_res: NtSetTimerResolutionFn = std::mem::transmute(proc);
+                let mut current = 0u32;
+                let status = set_res(desired, 1, &mut current);
+                tracing::info!(
+                    requested_us = desired / 10,
+                    actual_us = current / 10,
+                    status = format_args!("{status:#x}"),
+                    "timers: NtSetTimerResolution requested (LARP_TIMER_RES_US)"
+                );
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn timer_res_defaults_to_500_us_and_respects_disable_and_clamp() {
+        assert_eq!(parse_timer_res_100ns(None), Some(5000));
+        assert_eq!(parse_timer_res_100ns(Some("0")), None);
+        assert_eq!(parse_timer_res_100ns(Some("off")), None);
+        assert_eq!(parse_timer_res_100ns(Some("")), None);
+        assert_eq!(parse_timer_res_100ns(Some("250")), Some(5000));
+        assert_eq!(parse_timer_res_100ns(Some("750")), Some(7500));
+        assert_eq!(parse_timer_res_100ns(Some("2000")), Some(10_000));
+        assert_eq!(parse_timer_res_100ns(Some("bad")), None);
     }
 }

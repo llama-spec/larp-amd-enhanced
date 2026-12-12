@@ -25,6 +25,7 @@ pub mod speech;
 pub mod storage;
 pub mod theme;
 pub mod waits;
+pub mod wasapi;
 pub mod xasync;
 pub mod xg;
 pub mod xgame;
@@ -57,6 +58,7 @@ pub(crate) fn all() -> Vec<HleModule> {
         net::module(),
         placement::module(),
         waits::module(),
+        wasapi::module(),
         xmem::module(),
         xsystem::module(),
     ];

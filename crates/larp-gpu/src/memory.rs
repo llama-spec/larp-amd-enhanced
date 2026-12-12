@@ -555,6 +555,16 @@ fn c_used(c: &Numbered, now: u64) {
     c.used.set(c.used.get().max(now));
 }
 
+/// Drops the run record of a title descriptor heap's host heap that goes
+/// (`crate::descriptor::Heap::drop`; upstream #1836): a later heap at the same
+/// address would otherwise take its base.
+pub(crate) fn forget_heap(host: &HostHeap) {
+    let gone = memory()
+        .as_mut()
+        .and_then(|m| m.heaps.remove(&(std::ptr::from_ref(host) as usize)));
+    drop(gone);
+}
+
 fn memory() -> std::sync::MutexGuard<'static, Option<Memory>> {
     MEMORY.lock().unwrap_or_else(|e| e.into_inner())
 }

@@ -566,6 +566,28 @@ impl Live {
         self.0 = 0;
         let_go(ready);
     }
+
+    #[inline]
+    pub(crate) fn take_serial(&mut self) -> u64 {
+        std::mem::replace(&mut self.0, 0)
+    }
+
+    /// Ends all `serials` under a single `ORDER` lock and `ready()` sweep.
+    pub(crate) fn end_batch(serials: &[u64]) {
+        if serials.is_empty() {
+            return;
+        }
+        let ready = {
+            let mut order = ORDER.lock().unwrap_or_else(|e| e.into_inner());
+            for &s in serials {
+                if s != 0 {
+                    order.live.remove(&s);
+                }
+            }
+            order.ready()
+        };
+        let_go(ready);
+    }
 }
 
 impl Drop for Live {

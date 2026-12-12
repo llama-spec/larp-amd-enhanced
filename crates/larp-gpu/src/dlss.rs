@@ -92,6 +92,16 @@ static RENDER_THREAD: AtomicBool = AtomicBool::new(false);
 /// Why neither DLSS nor FSR answers in this run, where neither can.
 static NOT_USED: OnceLock<String> = OnceLock::new();
 
+/// Last render pixel count (`width * height`) returned by [`render_size`],
+/// updated at startup and on every live frame reset (0 before first call).
+static LAST_RENDER_PIXELS: AtomicU64 = AtomicU64::new(0);
+
+/// Pixel count (`width * height`) of the active render size on the DLSS/FSR
+/// path, or 0 before [`render_size`] has been queried.
+pub(crate) fn render_pixels() -> u64 {
+    LAST_RENDER_PIXELS.load(Relaxed)
+}
+
 /// Both sides of the title's render size are multiples of this: it makes
 /// targets of a half, a quarter and a sixteenth of the size rounding down
 /// and counts the 16-pixel tiles they hold rounding up.
@@ -296,7 +306,9 @@ pub fn render_size(width: i32, height: i32) -> (i32, i32) {
         let lines = (f64::from(output) * scale / f64::from(GRID) + 0.5).floor() as i32;
         lines.min(output / GRID).max(1) * GRID
     };
-    (side(width), side(height))
+    let (w, h) = (side(width), side(height));
+    LAST_RENDER_PIXELS.store(u64::from(w.max(0) as u32) * u64::from(h.max(0) as u32), Relaxed);
+    (w, h)
 }
 
 // FidelityFX API constants (`ffx_api.h`, `ffx_upscale.h`).

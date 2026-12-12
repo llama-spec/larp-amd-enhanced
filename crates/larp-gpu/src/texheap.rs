@@ -200,6 +200,7 @@ pub(crate) fn texture(
     let mut texture = std::ptr::null_mut();
     let (mut bytes, mut how, mut saved) = (0u64, 0u32, 0u64);
     let grow = crate::cardmem::may_grow(block_size());
+    let placing = std::time::Instant::now();
     // SAFETY: the allocator and the device are live; `desc` is a whole
     // description the caller holds; the out pointers are ours.
     let made = unsafe {
@@ -215,6 +216,7 @@ pub(crate) fn texture(
             &mut saved,
         )
     };
+    note_slow("a streamed texture placed in a heap", placing, bytes);
     if made.is_err() || texture.is_null() {
         static SAID: std::sync::Once = std::sync::Once::new();
         SAID.call_once(|| {
@@ -280,8 +282,26 @@ pub(crate) fn keep_spares(count: usize) {
     state.update(count, ALLOCATOR.get().and_then(Option::as_ref), |alloc, target| {
         // SAFETY: the allocator is live for the run and `SPARE_STATE`
         // serializes every `larp_d3d12ma_spares` call.
-        unsafe { larp_d3d12ma_spares(alloc.0, target as u64, MAX_SHED_PER_TICK) != 0 }
+        let shedding = std::time::Instant::now();
+        let excess = unsafe { larp_d3d12ma_spares(alloc.0, target as u64, MAX_SHED_PER_TICK) != 0 };
+        note_slow("empty heaps of the pools let go", shedding, 0);
+        excess
     });
+}
+
+/// Says a call into the driver or the allocator that took 50 ms or more
+/// (each said, with its thread): the texture sends stood 1.5 s twice in
+/// two long runs while streamed textures were placed in new heaps.
+pub(crate) fn note_slow(what: &str, began: std::time::Instant, bytes: u64) {
+    let took = began.elapsed();
+    if took >= std::time::Duration::from_millis(50) {
+        tracing::warn!(
+            ms = took.as_millis() as u64,
+            bytes,
+            thread = std::thread::current().name().unwrap_or("?"),
+            "card memory: a slow call: {what}"
+        );
+    }
 }
 
 #[cfg(test)]

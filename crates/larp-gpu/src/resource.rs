@@ -1339,6 +1339,53 @@ fn textures() -> std::sync::MutexGuard<'static, std::collections::BTreeSet<usize
     TEXTURES.lock().unwrap_or_else(|e| e.into_inner())
 }
 
+/// The title placed its alias pool again at `[from, to)`
+/// (`crate::regions` `pool_replaced`): the host copies of the title textures
+/// whose memory lies there, and of the textures made for placed views there,
+/// are let go (retired past running submissions, their cached views
+/// forgotten); a texture used again gets a new one at its next use, in the
+/// new placement's layout or with memory of its own. Textures the title's
+/// events feed (`crate::texevents`) are left as they are. How many were let
+/// go, their bytes, and how many texture objects lie there at all.
+pub(crate) fn pool_replaced(from: usize, to: usize) -> [u64; 3] {
+    use std::sync::atomic::Ordering::Relaxed;
+    let mut gone: Vec<(usize, Made)> = Vec::new();
+    let mut seen = 0u64;
+    {
+        let all = textures();
+        for &at in all.iter() {
+            // SAFETY: a texture leaves the table before it is freed, under
+            // the lock held here (`Drop for Resource`).
+            let r = unsafe { &*(at as *const Resource) };
+            let Backing::Address(address) = r.backing else { continue };
+            let address = address as usize;
+            if address < from || address >= to {
+                continue;
+            }
+            seen += 1;
+            if r.host.evented.load(Relaxed) || r.host.locked.load(Relaxed) {
+                continue;
+            }
+            let made = r.host.made.lock().unwrap_or_else(|e| e.into_inner()).take();
+            if let Some(made) = made {
+                gone.push((at, made));
+            }
+        }
+    }
+    let mut bytes = 0u64;
+    let n = gone.len() as u64;
+    for (at, (host, twin)) in gone {
+        bytes += host.bytes;
+        crate::descriptor::forget(at);
+        crate::texture::forget(at);
+        crate::host::retire(host);
+        if let Some(twin) = twin {
+            crate::host::retire(twin);
+        }
+    }
+    [n, bytes, seen]
+}
+
 /// The title textures the host renders to or writes (targets, depth,
 /// unordered access), by the address of their memory: what a view the
 /// title places in that memory in another format shows ([`alias_of`]). A

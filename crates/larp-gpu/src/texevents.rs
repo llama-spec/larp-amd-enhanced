@@ -1017,6 +1017,7 @@ fn texture_pool() -> Option<&'static Mutex<std::sync::mpsc::Sender<TextureWork>>
 /// during fast streaming do not stall the submit thread or compete with the
 /// V-Cache CCD.
 fn send_late(late: &Arc<Late>) {
+    premake_hosted(late.hosted.clone());
     if let Some(send) = texture_pool() {
         let _ = send
             .lock()
@@ -1025,14 +1026,65 @@ fn send_late(late: &Arc<Late>) {
     }
 }
 
+fn premake_pool() -> Option<&'static Mutex<std::sync::mpsc::Sender<Arc<Hosted>>>> {
+    static POOL: OnceLock<Option<Mutex<std::sync::mpsc::Sender<Arc<Hosted>>>>> = OnceLock::new();
+    POOL.get_or_init(|| {
+        let count = if std::thread::available_parallelism().map_or(0, |n| n.get()) >= 12 {
+            2
+        } else {
+            1
+        };
+        let (send, receive) = std::sync::mpsc::channel::<Arc<Hosted>>();
+        let rx = Arc::new(Mutex::new(receive));
+        let mut spawned = 0usize;
+        for idx in 0..count {
+            let rx = rx.clone();
+            let work = move || loop {
+                let next = {
+                    let guard = rx.lock().unwrap_or_else(|e| e.into_inner());
+                    guard.recv()
+                };
+                match next {
+                    Ok(hosted) => {
+                        let _ = hosted.texture(Maker::Thread);
+                    }
+                    Err(_) => break,
+                }
+            };
+            match std::thread::Builder::new()
+                .name(format!("larp-tex-premake-{idx}"))
+                .spawn(work)
+            {
+                Ok(_) => spawned += 1,
+                Err(e) => {
+                    tracing::warn!("texture events: failed to spawn premake worker {idx}: {e}");
+                }
+            }
+        }
+        if spawned > 0 {
+            tracing::info!(
+                workers = spawned,
+                "texture events: dedicated priority texture premake pool started"
+            );
+            Some(Mutex::new(send))
+        } else {
+            None
+        }
+    })
+    .as_ref()
+}
+
 /// Offloads lazy D3D12 placed-texture creation for `hosted` (e.g. `mips`
-/// `Op::Copy` shrink targets) onto the background `larp-textures` worker pool
-/// so `Host::texture_send` on the submit thread hits a warm `OnceLock`.
+/// `Op::Copy` shrink targets) onto a dedicated priority `larp-tex-premake`
+/// pool (never head-of-line blocked behind slow CPU detiling in
+/// `larp-textures`) so `Host::texture_send` hits a warm `OnceLock`.
 pub(crate) fn premake_hosted(hosted: Arc<Hosted>) {
     if hosted.made().is_some() || hosted.unmade() {
         return;
     }
-    if let Some(send) = texture_pool() {
+    if let Some(send) = premake_pool() {
+        let _ = send.lock().unwrap_or_else(|e| e.into_inner()).send(hosted);
+    } else if let Some(send) = texture_pool() {
         let _ = send
             .lock()
             .unwrap_or_else(|e| e.into_inner())

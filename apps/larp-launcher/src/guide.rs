@@ -135,7 +135,7 @@ fn guide_parts(key: &str) -> (Group, Impact, &'static str) {
         "upscaler_mode" => (
             Group::EngineMisc,
             Impact::BigFps,
-            "Quality = best image (+35% FPS); Balanced = +50% FPS; Performance = +70% FPS. Best single FPS slider.",
+            "Ultra Quality = 0.77x near-native; Quality = 0.67x (+35% FPS); Balanced = 0.58x (+50% FPS); Performance = 0.5x (+70% FPS). Best single FPS slider.",
         ),
         "upscaler_sharpening" => (
             Group::EngineMisc,

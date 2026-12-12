@@ -92,19 +92,28 @@ use crate::host::HostList;
 // D3D12_BARRIER_SYNC bits.
 pub(crate) const SYNC_NONE: u32 = 0;
 pub(crate) const SYNC_ALL: u32 = 0x1;
+const SYNC_PIXEL_SHADING: u32 = 0x10;
 const SYNC_DEPTH_STENCIL: u32 = 0x20;
+const SYNC_RENDER_TARGET: u32 = 0x40;
 const SYNC_COMPUTE_SHADING: u32 = 0x80;
 pub(crate) const SYNC_COPY: u32 = 0x200;
+const SYNC_RESOLVE: u32 = 0x400;
 pub(crate) const SYNC_EXECUTE_INDIRECT: u32 = 0x800;
 pub(crate) const SYNC_ALL_SHADING: u32 = 0x1000;
+const SYNC_CLEAR_UAV: u32 = 0x8000;
 // D3D12_BARRIER_ACCESS bits.
 pub(crate) const ACCESS_COMMON: u32 = 0;
+const ACCESS_RENDER_TARGET: u32 = 0x8;
 pub(crate) const ACCESS_UNORDERED_ACCESS: u32 = 0x10;
 const ACCESS_DEPTH_STENCIL_WRITE: u32 = 0x20;
+const ACCESS_DEPTH_STENCIL_READ: u32 = 0x40;
 pub(crate) const ACCESS_SHADER_RESOURCE: u32 = 0x80;
 pub(crate) const ACCESS_INDIRECT_ARGUMENT: u32 = 0x200;
 pub(crate) const ACCESS_COPY_DEST: u32 = 0x400;
 pub(crate) const ACCESS_COPY_SOURCE: u32 = 0x800;
+const ACCESS_RESOLVE_DEST: u32 = 0x1000;
+const ACCESS_RESOLVE_SOURCE: u32 = 0x2000;
+const ACCESS_SHADING_RATE_SOURCE: u32 = 0x1_0000;
 const ACCESS_NO_ACCESS: u32 = 0x8000_0000;
 // D3D12_BARRIER_LAYOUT values; 31 is the console's for a back buffer handed
 // to the display.
@@ -304,13 +313,22 @@ fn holds(layout: u32, access: u32) -> bool {
 /// no layout (the title's last barrier left it UNDEFINED) is taken from
 /// and back to UNDEFINED with no access, as the specification asks.
 pub(crate) fn bracket(texture: &crate::resource::HostTexture, access: u32) -> (Vec<Texture>, Vec<Texture>) {
+    bracket_for_queue(texture, access, false)
+}
+
+/// As [`bracket`], choosing sync scopes legal on `compute_queue` when `true`.
+pub(crate) fn bracket_for_queue(
+    texture: &crate::resource::HostTexture,
+    access: u32,
+    compute_queue: bool,
+) -> (Vec<Texture>, Vec<Texture>) {
     let mut there = Vec::new();
     let mut back = Vec::new();
     for (sub, layout) in texture.layouts() {
         if holds(layout, access) {
             continue;
         }
-        let [to, from] = around(&texture.texture, sub, layout, access);
+        let [to, from] = around_for_queue(&texture.texture, sub, layout, access, compute_queue);
         there.push(to);
         back.push(from);
     }
@@ -319,19 +337,64 @@ pub(crate) fn bracket(texture: &crate::resource::HostTexture, access: u32) -> (V
     (there, back)
 }
 
+/// Tight `(sync, access)` scope for a texture in enhanced barrier `layout`,
+/// avoiding blanket `SYNC_ALL` full-GPU drains when bracketing readback copies
+/// and texture uploads. On a compute queue, only compute-legal sync bits are
+/// emitted (`SYNC_ALL` fallback otherwise).
+fn layout_scope(layout: u32, compute_queue: bool) -> (u32, u32) {
+    if layout == LAYOUT_UNDEFINED {
+        return (SYNC_NONE, ACCESS_NO_ACCESS);
+    }
+    if compute_queue {
+        return match layout {
+            LAYOUT_UNORDERED_ACCESS => (SYNC_COMPUTE_SHADING | SYNC_CLEAR_UAV, ACCESS_UNORDERED_ACCESS),
+            LAYOUT_SHADER_RESOURCE => (SYNC_COMPUTE_SHADING, ACCESS_SHADER_RESOURCE),
+            LAYOUT_COPY_SOURCE => (SYNC_COPY, ACCESS_COPY_SOURCE),
+            LAYOUT_COPY_DEST => (SYNC_COPY, ACCESS_COPY_DEST),
+            _ => (SYNC_ALL, ACCESS_COMMON),
+        };
+    }
+    match layout {
+        LAYOUT_RENDER_TARGET => (SYNC_RENDER_TARGET, ACCESS_RENDER_TARGET),
+        LAYOUT_DEPTH_STENCIL_WRITE => (SYNC_DEPTH_STENCIL, ACCESS_DEPTH_STENCIL_WRITE),
+        LAYOUT_DEPTH_STENCIL_READ => (SYNC_DEPTH_STENCIL, ACCESS_DEPTH_STENCIL_READ),
+        LAYOUT_UNORDERED_ACCESS => (SYNC_ALL_SHADING | SYNC_CLEAR_UAV, ACCESS_UNORDERED_ACCESS),
+        LAYOUT_SHADER_RESOURCE => (SYNC_ALL_SHADING, ACCESS_SHADER_RESOURCE),
+        LAYOUT_COPY_SOURCE => (SYNC_COPY, ACCESS_COPY_SOURCE),
+        LAYOUT_COPY_DEST => (SYNC_COPY, ACCESS_COPY_DEST),
+        LAYOUT_RESOLVE_SOURCE => (SYNC_RESOLVE, ACCESS_RESOLVE_SOURCE),
+        LAYOUT_RESOLVE_DEST => (SYNC_RESOLVE, ACCESS_RESOLVE_DEST),
+        LAYOUT_SHADING_RATE_SOURCE => (SYNC_PIXEL_SHADING, ACCESS_SHADING_RATE_SOURCE),
+        _ => (SYNC_ALL, ACCESS_COMMON),
+    }
+}
+
 /// The two barriers that take the subresources `sub` of `texture` from
 /// `layout` to the layout of `access` ([`ACCESS_COPY_SOURCE`],
 /// [`ACCESS_COPY_DEST`] or [`ACCESS_SHADER_RESOURCE`]) and back.
 pub(crate) fn around(texture: &ID3D12Resource, sub: [u32; 6], layout: u32, access: u32) -> [Texture; 2] {
+    around_for_queue(texture, sub, layout, access, false)
+}
+
+/// As [`around`], choosing sync scopes legal on `compute_queue` when `true`.
+pub(crate) fn around_for_queue(
+    texture: &ID3D12Resource,
+    sub: [u32; 6],
+    layout: u32,
+    access: u32,
+    compute_queue: bool,
+) -> [Texture; 2] {
     use windows::core::Interface;
     let (to, used) = match access {
         ACCESS_COPY_DEST => (LAYOUT_COPY_DEST, SYNC_COPY),
-        ACCESS_SHADER_RESOURCE => (LAYOUT_SHADER_RESOURCE, SYNC_ALL_SHADING),
+        ACCESS_SHADER_RESOURCE => (
+            LAYOUT_SHADER_RESOURCE,
+            if compute_queue { SYNC_COMPUTE_SHADING } else { SYNC_ALL_SHADING },
+        ),
         _ => (LAYOUT_COPY_SOURCE, SYNC_COPY),
     };
     let resource = texture.as_raw();
-    // (UNDEFINED holds no access, and is left and entered with no sync.)
-    let (sync, held) = if layout == LAYOUT_UNDEFINED { (SYNC_NONE, ACCESS_NO_ACCESS) } else { (SYNC_ALL, ACCESS_COMMON) };
+    let (sync, held) = layout_scope(layout, compute_queue);
     [
         Texture { sync: [sync, used], access: [held, access], layout: [layout, to], resource, sub, flags: 0 },
         Texture { sync: [used, sync], access: [access, held], layout: [to, layout], resource, sub, flags: 0 },
@@ -1874,5 +1937,28 @@ mod compute_sanitize_tests {
         r.kept = vec![a, b];
         r.coalesce_globals();
         assert_eq!(r.kept, vec![a, b]);
+    }
+
+    #[test]
+    fn layout_scope_avoids_sync_all_on_known_layouts_and_stays_compute_legal() {
+        assert_eq!(layout_scope(LAYOUT_UNDEFINED, false), (SYNC_NONE, ACCESS_NO_ACCESS));
+        assert_eq!(layout_scope(LAYOUT_RENDER_TARGET, false), (SYNC_RENDER_TARGET, ACCESS_RENDER_TARGET));
+        assert_eq!(
+            layout_scope(LAYOUT_DEPTH_STENCIL_WRITE, false),
+            (SYNC_DEPTH_STENCIL, ACCESS_DEPTH_STENCIL_WRITE)
+        );
+        assert_eq!(
+            layout_scope(LAYOUT_UNORDERED_ACCESS, false),
+            (SYNC_ALL_SHADING | SYNC_CLEAR_UAV, ACCESS_UNORDERED_ACCESS)
+        );
+        assert_eq!(layout_scope(LAYOUT_COMMON, false), (SYNC_ALL, ACCESS_COMMON));
+
+        // Compute queue must never emit graphics-only sync bits.
+        assert_eq!(
+            layout_scope(LAYOUT_UNORDERED_ACCESS, true),
+            (SYNC_COMPUTE_SHADING | SYNC_CLEAR_UAV, ACCESS_UNORDERED_ACCESS)
+        );
+        assert_eq!(layout_scope(LAYOUT_SHADER_RESOURCE, true), (SYNC_COMPUTE_SHADING, ACCESS_SHADER_RESOURCE));
+        assert_eq!(layout_scope(LAYOUT_RENDER_TARGET, true), (SYNC_ALL, ACCESS_COMMON));
     }
 }

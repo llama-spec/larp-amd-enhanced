@@ -83,6 +83,63 @@ pub(crate) fn opt_copy_on_graphics() -> bool {
     })
 }
 
+/// Batch pre-submit `pieces`, `bufobj`, and `heapfeed` `CopyBufferRegion`
+/// uploads directly onto the submission's `pre_lists` graphics command list
+/// with resource-scoped `D3D12_BUFFER_BARRIER`s. Default OFF (opt-in `=1`):
+/// on RX 9070 XT the `SYNC_ALL` buffer barriers on `fed_buffer` across 12+
+/// submissions/frame regressed GPU frame time by ~3 ms vs async `copy_queue`.
+#[inline]
+pub(crate) fn opt_inline_pre_copies() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = std::env::var_os("LARP_INLINE_PRE_COPIES")
+            .is_some_and(|v| v == "1" || v.eq_ignore_ascii_case("on"));
+        tracing::info!(
+            on,
+            "perf: batched pre-submit inline buffer copies on graphics queue (LARP_INLINE_PRE_COPIES)"
+        );
+        on
+    })
+}
+
+/// Offload `copy_send_refs` (`copy_trim` + `copy_rec` + `copy_exec`) onto a
+/// dedicated `larp-copy` background thread at the start of `Host::submit()`,
+/// overlapping `copy_queue` work with `steps`, `preludes`, and `texture_send`
+/// while firing SDMA uploads 2-3 ms earlier. Default ON; disable with
+/// `LARP_ASYNC_COPY_SEND=0`.
+#[inline]
+pub(crate) fn opt_async_copy_send() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    env_bool(
+        &ON,
+        "LARP_ASYNC_COPY_SEND",
+        "async larp-copy worker overlapping copy_queue recording with submit",
+    )
+}
+
+/// Parallelize unmade-texture creation inside `Host::texture_send()` across
+/// a persistent worker pool (does not parallelize lock-bound `tex_mirrors`
+/// or `mips_remake`). Default ON; disable with `LARP_PARALLEL_SUBMIT=0`.
+/// Run `Host::texture_send` on the `larp-texsend` thread while the
+/// submitting thread does the small sends, tile mappings and card checks,
+/// joined before the lists are sent. Default ON; `LARP_PAR_TEXTURE_SEND=0`
+/// keeps it on the submitting thread.
+#[inline]
+pub(crate) fn opt_par_texture_send() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    env_bool(&ON, "LARP_PAR_TEXTURE_SEND", "texture sends on their own thread")
+}
+
+#[inline]
+pub(crate) fn opt_parallel_submit() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    env_bool(
+        &ON,
+        "LARP_PARALLEL_SUBMIT",
+        "parallel submit workers for unmade texture creation",
+    )
+}
+
 #[inline]
 pub(crate) fn opt_skip_empty_lists() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();

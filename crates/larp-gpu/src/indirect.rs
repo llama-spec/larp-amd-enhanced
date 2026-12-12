@@ -64,12 +64,12 @@ RWStructuredBuffer<uint> dst_args : register(u0);
 // The list's work so far (vertex instances, threads): past the budget,
 // records run empty.
 RWStructuredBuffer<uint> budget : register(u1);
-static const uint BUDGET = 1u << 27;
+static const uint BUDGET = 1u << 29;
 // The vertices or indices an instance from which a draw record runs empty.
 static const uint MOST_DRAW = 1u << 23;
 // Groups of one dispatch; more run empty.
 static const uint GROUPS = 1u << 20;
-static const uint SPLIT = 2;
+static const uint SPLIT = 8;
 // Each group charges the budget once: the costs of its records go here,
 // one thread charges their sum, saturating as each record would in lane
 // order, and every thread then reads whether its own record fitted. A
@@ -78,8 +78,10 @@ static const uint SPLIT = 2;
 // budget was) every atomic crosses the bus on a card of its own.
 groupshared uint costs[64];
 groupshared uint fits[64];
+groupshared uint group_all_fit;
 groupshared uint largest_asked;
 groupshared uint all_asked;
+groupshared uint changed_count;
 [numthreads(64, 1, 1)]
 void main(uint3 id : SV_DispatchThreadID, uint gi : SV_GroupIndex) {
     uint eff_count = records;
@@ -116,13 +118,17 @@ void main(uint3 id : SV_DispatchThreadID, uint gi : SV_GroupIndex) {
     uint asked = 0;
     uint2 draw_counts = uint2(0, 0);
     uint3 groups = uint3(0, 0, 0);
+    uint3 orig = uint3(0, 0, 0);
     if (gi == 0) {
         largest_asked = 0;
         all_asked = 0;
+        changed_count = 0;
+        group_all_fit = 0;
     }
     if (active && rkind <= 1) {
         // Draws: vertex or index count, then instances.
         uint2 want = uint2(src_args[src_at], src_args[src_at + 1u]);
+        orig = uint3(want.x, want.y, 0u);
         // A record of MOST_DRAW vertices or indices an instance, or more, is
         // no draw of the title's (a slot it has not filled): it runs empty
         // and charges nothing (a window checker found 90 records of 2^24
@@ -136,6 +142,7 @@ void main(uint3 id : SV_DispatchThreadID, uint gi : SV_GroupIndex) {
         draw_counts = uint2(count, instances);
     } else if (active && rkind == 2) {
         uint3 given = uint3(src_args[src_at], src_args[src_at + 1u], src_args[src_at + 2u]);
+        orig = given;
         uint3 g = min(given, uint3(65535u, 65535u, 65535u));
         // In parts: one dimension, and not the garbage of an argument
         // nothing wrote.
@@ -151,6 +158,7 @@ void main(uint3 id : SV_DispatchThreadID, uint gi : SV_GroupIndex) {
     } else if (active) {
         // Mesh dispatches: the console's are one-dimensional.
         uint3 g = uint3(src_args[src_at], src_args[src_at + 1u], src_args[src_at + 2u]);
+        orig = g;
         // A record over the most a dispatch runs is a slot the title has
         // not filled (all ones): empty, and not counted as asked either.
         // As 65,535 groups, its meshlets would read through the garbage
@@ -165,7 +173,7 @@ void main(uint3 id : SV_DispatchThreadID, uint gi : SV_GroupIndex) {
     }
     costs[gi] = cost;
     GroupMemoryBarrierWithGroupSync();
-    if (active && rkind > 2) {
+    if (active && rkind > 2 && asked != 0) {
         // Diagnostics, in the budget buffer's next words (below): the
         // largest group count a mesh record asked for, and the groups
         // asked in all.
@@ -179,62 +187,88 @@ void main(uint3 id : SV_DispatchThreadID, uint gi : SV_GroupIndex) {
     uint first = id.x - gi;
     uint n = eff_count > first ? min(64u, eff_count - first) : 0u;
     if (gi == 0 && n > 0) {
-        // What the records charge, from `before` on, in lane order: a
-        // record that does not fit whole runs empty and takes the rest.
-        // Only the group's own records are walked.
-        uint before;
-        InterlockedOr(budget[0], 0, before);
-        while (before < BUDGET) {
-            uint next = before;
-            for (uint j = 0; j < n; j++) {
-                uint c = costs[j];
-                if (c > 0 && next < BUDGET) {
-                    next = (BUDGET - next <= c) ? BUDGET : (next + c);
+        uint total_cost = 0;
+        for (uint j = 0; j < n; j++) {
+            uint c = costs[j];
+            if (c > BUDGET - total_cost) {
+                total_cost = BUDGET + 1u;
+                break;
+            }
+            total_cost += c;
+        }
+        if (total_cost == 0) {
+            group_all_fit = 1u;
+        } else {
+            uint before;
+            InterlockedOr(budget[0], 0, before);
+            bool all_fit = false;
+            while (before < BUDGET) {
+                uint next;
+                if (total_cost <= BUDGET - before) {
+                    next = before + total_cost;
+                    all_fit = true;
+                } else {
+                    all_fit = false;
+                    next = before;
+                    for (uint j = 0; j < n; j++) {
+                        uint c = costs[j];
+                        if (c > 0 && next < BUDGET) {
+                            next = (BUDGET - next <= c) ? BUDGET : (next + c);
+                        }
+                    }
+                }
+                if (next == before) break;
+                uint prev;
+                InterlockedCompareExchange(budget[0], before, next, prev);
+                if (prev == before) break;
+                before = prev;
+            }
+            if (all_fit && before < BUDGET) {
+                group_all_fit = 1u;
+            } else {
+                uint at = before;
+                for (uint k = 0; k < n; k++) {
+                    uint c = costs[k];
+                    uint fit = 1;
+                    if (c > 0) {
+                        fit = (at < BUDGET && BUDGET - at >= c) ? 1u : 0u;
+                        at = (at >= BUDGET || BUDGET - at <= c) ? BUDGET : (at + c);
+                    }
+                    fits[k] = fit;
                 }
             }
-            if (next == before) break;
-            uint prev;
-            InterlockedCompareExchange(budget[0], before, next, prev);
-            if (prev == before) break;
-            before = prev;
         }
-        uint at = before;
-        for (uint k = 0; k < n; k++) {
-            uint c = costs[k];
-            uint fit = 1;
-            if (c > 0) {
-                fit = (at < BUDGET && BUDGET - at >= c) ? 1u : 0u;
-                at = (at >= BUDGET || BUDGET - at <= c) ? BUDGET : (at + c);
-            }
-            fits[k] = fit;
+    }
+    GroupMemoryBarrierWithGroupSync();
+    bool over = active && group_all_fit == 0u && fits[gi] == 0u;
+    if (active) {
+        bool changed;
+        if (rkind <= 1) {
+            uint2 out2 = over ? uint2(0, 0) : draw_counts;
+            changed = out2.x != orig.x || out2.y != orig.y;
+        } else {
+            uint3 out3 = over ? uint3(0, 0, 0) : groups;
+            changed = out3.x != orig.x || out3.y != orig.y || out3.z != orig.z;
+        }
+        if (changed) {
+            uint was;
+            InterlockedAdd(changed_count, 1u, was);
         }
     }
     GroupMemoryBarrierWithGroupSync();
     if (gi == 0 && n > 0) {
         uint was;
-        InterlockedMax(budget[1], largest_asked, was);
-        InterlockedAdd(budget[2], all_asked, was);
+        if (rkind > 2 && all_asked != 0) {
+            InterlockedMax(budget[1], largest_asked, was);
+            InterlockedAdd(budget[2], all_asked, was);
+        }
+        InterlockedAdd(budget[6], n, was);
+        if (changed_count != 0) {
+            InterlockedAdd(budget[5], changed_count, was);
+        }
     }
     if (!active) {
         return;
-    }
-    bool over = fits[gi] == 0;
-    {
-        // Diagnostics, budget words 5 and 6: the records whose counts
-        // leave here other than the title wrote them (5), all (6).
-        bool changed;
-        if (rkind <= 1) {
-            uint2 out2 = over ? uint2(0, 0) : draw_counts;
-            changed = out2.x != src_args[src_at] || out2.y != src_args[src_at + 1u];
-        } else {
-            uint3 out3 = over ? uint3(0, 0, 0) : groups;
-            changed = out3.x != src_args[src_at] || out3.y != src_args[src_at + 1u] || out3.z != src_args[src_at + 2u];
-        }
-        uint noted;
-        InterlockedAdd(budget[6], 1u, noted);
-        if (changed) {
-            InterlockedAdd(budget[5], 1u, noted);
-        }
     }
     if (rkind <= 1) {
         if (over) {
@@ -401,10 +435,29 @@ fn validate_layout(
 }
 
 /// The parts [`bound_split`] makes of a dispatch, the most groups of each,
-/// and the bytes between them.
-pub(crate) const SPLIT: u32 = 2;
+/// and the bytes between them. Eight parts cover up to 524,280 groups in x
+/// (FinalGather at 4K Ultra Quality is 153,088 groups and at 4K Native is
+/// 261,120 groups; SPLIT = 2 capped at 131,070 and dropped the lower half
+/// of the screen).
+pub(crate) const SPLIT: u32 = 8;
 pub(crate) const PART: u32 = 65_535;
 pub(crate) const PART_BYTES: u64 = 12;
+
+/// Number of split parts to execute in [`crate::draw`] for the active render
+/// size (bounded by [`SPLIT`]): `2` up to 1440p (`131,070` groups), `4` up to
+/// Native 4K (`262,140` groups, covering `153,088` at Ultra Quality and
+/// `261,120` at 4K Native without issuing 4 extra empty indirect dispatches
+/// per pass), and `SPLIT` (`8`) beyond 4K.
+pub(crate) fn split_parts() -> u32 {
+    let pixels = crate::dlss::render_pixels();
+    if pixels <= BIG_RENDER {
+        2
+    } else if pixels <= 9_000_000 {
+        4
+    } else {
+        SPLIT
+    }
+}
 
 /// Records, in `list`, the non-destructive clamp of the record at `src` of
 /// one dispatch that a program with a group base runs
@@ -560,13 +613,67 @@ const BOUNDED: &[(&str, Bound)] = &[
     ("ff6fdf23ce0b9048", Bound::Screen), // SpatialFilter
 ];
 
+/// Unread programs whose group count follows a count of the title's
+/// objects, not the render size: never executed in parts, at any render
+/// size (as at 1440p). Split above [`BIG_RENDER`], their records (once past
+/// 65,535 groups mid-session) ran up to 262,140 groups a frame: 10-17 ms of
+/// `CS_UpdateParticles` alone on an RX 9070 XT at 4K Ultra Quality, the
+/// frame rate halved (`prof-v55-cardtimes.log`). By hash, in order.
+const RENDER_FREE: &[&str] = &[
+    "660814153af43185", // CS_UpdateParticles
+    "c9da71da40af2e28", // ptfx_CS_PreRenderSprite
+    "f8f50ab85e7b10bb", // CS_DrawBatch (particles)
+];
+
 /// Whether an indirect dispatch of program `hash` is executed as the title
-/// made it, and why: every program but those of [`OVER`].
+/// made it, and why: every program but those of [`OVER`] (and unread programs
+/// when the live render size exceeds [`BIG_RENDER`], but those of
+/// [`RENDER_FREE`]).
 pub(crate) fn bounded(hash: &str) -> Option<Bound> {
     if OVER.binary_search(&hash).is_ok() {
         return None;
     }
-    Some(BOUNDED.binary_search_by(|(h, _)| (*h).cmp(hash)).map_or(Bound::Unread, |i| BOUNDED[i].1))
+    if RENDER_FREE.binary_search(&hash).is_ok() {
+        return Some(Bound::Unread);
+    }
+    match BOUNDED.binary_search_by(|(h, _)| (*h).cmp(hash)) {
+        Ok(i) => Some(BOUNDED[i].1),
+        // Above 1440p (~4M pixels: 4K Ultra Quality 2944x1664 = 4.90M px,
+        // 4K Native 3840x2160 = 8.29M px), unread indirect dispatches can
+        // exceed 65,535 groups in x and drop the lower half of the screen.
+        // Below 4M pixels (e.g. 2560x1440 = 3.69M px), keep them unsplit.
+        Err(_) if big_render() => None,
+        Err(_) => Some(Bound::Unread),
+    }
+}
+
+/// Render pixels past which [`bounded`] splits programs nothing bounds.
+const BIG_RENDER: u64 = 4_000_000;
+
+/// Live check of whether the active render size exceeds [`BIG_RENDER`],
+/// updating immediately across F10 resolution/upscaler switches.
+/// `LARP_SPLIT_UNREAD=1`/`0` forces the answer.
+fn big_render() -> bool {
+    use std::sync::atomic::{AtomicU8, Ordering::Relaxed};
+    static FORCED: std::sync::OnceLock<Option<bool>> = std::sync::OnceLock::new();
+    let forced = *FORCED.get_or_init(|| match std::env::var("LARP_SPLIT_UNREAD").as_deref().map(str::trim) {
+        Ok("1" | "on" | "true") => Some(true),
+        Ok("0" | "off" | "false") => Some(false),
+        _ => None,
+    });
+    let pixels = crate::dlss::render_pixels();
+    let big = forced.unwrap_or(pixels > BIG_RENDER);
+    static LAST_LOGGED: AtomicU8 = AtomicU8::new(u8::MAX);
+    let state = u8::from(big);
+    if LAST_LOGGED.swap(state, Relaxed) != state {
+        tracing::info!(
+            pixels,
+            big,
+            forced = ?forced,
+            "indirect: unread dispatches executed in parts at this render size (LARP_SPLIT_UNREAD)"
+        );
+    }
+    big
 }
 
 /// Diagnostics: in `list`, before the execution of the record at `src` of a
@@ -738,5 +845,53 @@ fn record_passes(c: &Clamp, l: &ID3D12GraphicsCommandList, budget: u64, passes: 
             l.SetComputeRootUnorderedAccessView(3, dst_gpu);
             l.Dispatch(records.div_ceil(64), 1, 1);
         }
+    }
+}
+
+#[cfg(test)]
+mod clamp_shader_tests {
+    use windows::Win32::Graphics::Direct3D::Fxc::D3DCompile;
+    use windows::Win32::Graphics::Direct3D::ID3DBlob;
+    use windows::core::{PCSTR, s};
+
+    use super::{BIG_RENDER, PART, SOURCE, SPLIT, bounded};
+
+    #[test]
+    fn clamp_shader_compiles_with_split_8_and_large_budget() {
+        assert_eq!(SPLIT, 8);
+        assert!(SPLIT * PART >= 261_120, "must cover 4K native FinalGather (261,120 groups)");
+        assert!(2944u64 * 1664 > BIG_RENDER);
+        assert!(2560u64 * 1440 <= BIG_RENDER);
+        assert!(bounded("2dc364df5d3278b8").is_none()); // FinalGather_0_1_1_0 always split
+        assert!(super::RENDER_FREE.windows(2).all(|w| w[0] < w[1]), "RENDER_FREE sorted");
+        for h in super::RENDER_FREE {
+            assert!(super::OVER.binary_search(h).is_err());
+            assert_eq!(bounded(h), Some(super::Bound::Unread), "{h} never split");
+        }
+        assert!(SOURCE.contains("static const uint SPLIT = 8;"));
+        assert!(SOURCE.contains("static const uint BUDGET = 1u << 29;"));
+
+        let mut code: Option<ID3DBlob> = None;
+        let mut errors: Option<ID3DBlob> = None;
+        // SAFETY: static HLSL source string and entry/target literals live for the call.
+        let res = unsafe {
+            D3DCompile(
+                SOURCE.as_ptr().cast(),
+                SOURCE.len(),
+                PCSTR::null(),
+                None,
+                None,
+                s!("main"),
+                s!("cs_5_1"),
+                0,
+                0,
+                &mut code,
+                Some(&mut errors),
+            )
+        };
+        assert!(res.is_ok(), "indirect clamp shader failed to compile: {res:?}");
+        let blob = code.expect("compiled DXBC blob");
+        // SAFETY: valid COM blob returned by D3DCompile.
+        assert!(unsafe { blob.GetBufferSize() } > 0);
     }
 }

@@ -22,6 +22,7 @@
     "menu.choice.quality": "jakość",
     "menu.choice.ultra": "ultra",
     "menu.choice.ultra_performance": "ultra wydajność",
+    "menu.choice.ultra_quality": "ultra jakość",
     "menu.default.dlss_or_fsr": "DLSS jeśli dostępny, inaczej FSR",
     "menu.effect.env": "Ustawione przez {0}={1} w środowisku; wartość z pliku jest pomijana.",
     "menu.effect.now": "Działa natychmiast.",

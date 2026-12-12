@@ -22,6 +22,7 @@
     "menu.choice.quality": "品質",
     "menu.choice.ultra": "超高",
     "menu.choice.ultra_performance": "超級效能",
+    "menu.choice.ultra_quality": "超級品質",
     "menu.default.dlss_or_fsr": "支援則用 DLSS，否則用 FSR",
     "menu.effect.env": "由環境變數 {0}={1} 固定，設定檔中的值不會生效。",
     "menu.effect.now": "立即生效。",

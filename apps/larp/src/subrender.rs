@@ -107,23 +107,75 @@ impl Live {
 /// behind the build's five (two for each: `first_use_rec`, `worker_xrec`),
 /// by the record's address. A record's cells are never taken away: the
 /// title clears a record it allocates, and so are they then.
-static TRACK: std::sync::RwLock<Option<std::collections::HashMap<usize, &'static [std::sync::atomic::AtomicU64; 6]>>> = std::sync::RwLock::new(None);
+/// Fast non-cryptographic hasher for integer/tuple keys in sharded tables.
+#[derive(Default)]
+struct FastHasher(u64);
+
+impl std::hash::Hasher for FastHasher {
+    #[inline]
+    fn write(&mut self, bytes: &[u8]) {
+        let mut h = self.0;
+        for &b in bytes {
+            h = h.wrapping_mul(0x517c_c1b7_2722_0a95).wrapping_add(u64::from(b));
+        }
+        self.0 = h;
+    }
+
+    #[inline]
+    fn write_usize(&mut self, i: usize) {
+        self.0 = (self.0 ^ (i as u64)).wrapping_mul(0x9e37_79b9_7f4a_7c15);
+    }
+
+    #[inline]
+    fn finish(&self) -> u64 {
+        let mut z = self.0.wrapping_mul(0xbf58_476d_1ce4_e5b9);
+        z ^= z >> 30;
+        z = z.wrapping_mul(0x94d0_49bb_1331_11eb);
+        z ^ (z >> 31)
+    }
+}
+
+#[derive(Default, Clone, Copy)]
+struct FastBuildHasher;
+
+impl std::hash::BuildHasher for FastBuildHasher {
+    type Hasher = FastHasher;
+    #[inline]
+    fn build_hasher(&self) -> FastHasher {
+        FastHasher(0)
+    }
+}
+
+const TRACK_SHARDS: usize = 64;
+type TrackMap = std::collections::HashMap<usize, &'static [std::sync::atomic::AtomicU64; 6], FastBuildHasher>;
+static TRACK: [std::sync::RwLock<Option<TrackMap>>; TRACK_SHARDS] =
+    [const { std::sync::RwLock::new(None) }; TRACK_SHARDS];
+
+#[inline]
+fn track_shard(entry: usize) -> &'static std::sync::RwLock<Option<TrackMap>> {
+    &TRACK[((entry >> 4) ^ (entry >> 13)) & (TRACK_SHARDS - 1)]
+}
 
 /// Where record `entry` keeps pointer `kind` (0, 1) of queue slot `slot`
 /// (5 to 7).
 extern "C" fn track_cell(entry: usize, slot: usize, kind: usize) -> *const std::sync::atomic::AtomicU64 {
     let at = ((slot - BUILT) * 2 + kind).min(5);
-    if let Some(cells) = TRACK.read().unwrap_or_else(|e| e.into_inner()).as_ref().and_then(|map| map.get(&entry)) {
+    let shard = track_shard(entry);
+    if let Some(cells) = shard.read().unwrap_or_else(|e| e.into_inner()).as_ref().and_then(|map| map.get(&entry)) {
         return &cells[at];
     }
-    let mut map = TRACK.write().unwrap_or_else(|e| e.into_inner());
-    let cells = *map.get_or_insert_with(Default::default).entry(entry).or_insert_with(|| Box::leak(Box::new([const { std::sync::atomic::AtomicU64::new(0) }; 6])));
+    let mut map = shard.write().unwrap_or_else(|e| e.into_inner());
+    let cells = *map
+        .get_or_insert_with(Default::default)
+        .entry(entry)
+        .or_insert_with(|| Box::leak(Box::new([const { std::sync::atomic::AtomicU64::new(0) }; 6])));
     &cells[at]
 }
 
 /// After the title cleared a record it just allocated (`entry`).
 fn track_made(entry: usize, _: usize) {
-    if let Some(cells) = TRACK.read().unwrap_or_else(|e| e.into_inner()).as_ref().and_then(|map| map.get(&entry)) {
+    let shard = track_shard(entry);
+    if let Some(cells) = shard.read().unwrap_or_else(|e| e.into_inner()).as_ref().and_then(|map| map.get(&entry)) {
         for cell in cells.iter() {
             cell.store(0, Ordering::Relaxed);
         }
@@ -135,9 +187,13 @@ fn track_made(entry: usize, _: usize) {
 #[repr(C, align(16))]
 struct View([u8; 32]);
 
+const SHADOW_SHARDS: usize = 16;
+type ShadowViewMap = std::collections::HashMap<(usize, usize, usize), usize, FastBuildHasher>;
+
 /// An added thread's views of the shadow maps' depth targets, by the row,
 /// the thread and the target.
-static SHADOW_VIEWS: std::sync::RwLock<Option<std::collections::HashMap<(usize, usize, usize), usize>>> = std::sync::RwLock::new(None);
+static SHADOW_VIEWS: [std::sync::RwLock<Option<ShadowViewMap>>; SHADOW_SHARDS] =
+    [const { std::sync::RwLock::new(None) }; SHADOW_SHARDS];
 
 /// The view of target `index` of the row at `row` for the thread whose
 /// index byte is `scaled / 16`. The title's five views of a target differ
@@ -146,11 +202,15 @@ static SHADOW_VIEWS: std::sync::RwLock<Option<std::collections::HashMap<(usize, 
 /// on one thread: an added thread's is a copy of the first thread's, taken
 /// again at every use so that it follows the title's making the views anew.
 extern "C" fn shadow_view(row: usize, scaled: usize, index: usize) -> usize {
-    let key = (row, scaled >> 4, index);
-    let known = SHADOW_VIEWS.read().unwrap_or_else(|e| e.into_inner()).as_ref().and_then(|map| map.get(&key).copied());
+    let thread_slot = scaled >> 4;
+    let key = (row, thread_slot, index);
+    let shard = &SHADOW_VIEWS[((row >> 3) ^ thread_slot ^ index) & (SHADOW_SHARDS - 1)];
+    let known = shard.read().unwrap_or_else(|e| e.into_inner()).as_ref().and_then(|map| map.get(&key).copied());
     let view = known.unwrap_or_else(|| {
-        let mut map = SHADOW_VIEWS.write().unwrap_or_else(|e| e.into_inner());
-        *map.get_or_insert_with(Default::default).entry(key).or_insert_with(|| Box::leak(Box::new(View([0; 32]))) as *mut View as usize)
+        let mut map = shard.write().unwrap_or_else(|e| e.into_inner());
+        *map.get_or_insert_with(Default::default)
+            .entry(key)
+            .or_insert_with(|| Box::leak(Box::new(View([0; 32]))) as *mut View as usize)
     });
     unsafe {
         let first = *((*(row as *const usize) + index * 8) as *const usize);
@@ -620,13 +680,29 @@ fn tag_stub(s: &Subrender) -> Vec<u8> {
 }
 
 /// The recording threads to run, if more than the build's: what
-/// `LARP_SUBRENDER_WORKERS` asks for, else `most`.
+/// `LARP_SUBRENDER_WORKERS` asks for, else `most` on CPUs with > 12 logical
+/// processors. On <= 12 logical processors (e.g. 6C/12T), keep the title's
+/// native 5 threads so hardware async compute remains enabled and recording
+/// does not oversubscribe cores.
 fn asked(most: usize) -> Option<usize> {
     let Ok(text) = std::env::var("LARP_SUBRENDER_WORKERS") else {
+        let logical = std::thread::available_parallelism().map_or(8, |n| n.get());
+        if logical <= 12 {
+            tracing::info!(
+                logical,
+                "recording threads: {BUILT} (title native; <= 12 logical CPUs keeps hardware async compute on)"
+            );
+            return None;
+        }
         return (most > BUILT).then_some(most);
     };
     match text.trim().parse::<usize>() {
-        Ok(n) if n == BUILT => None,
+        Ok(n) if n == BUILT => {
+            tracing::info!(
+                "recording threads: {BUILT} (LARP_SUBRENDER_WORKERS=5; title native async compute stays on)"
+            );
+            None
+        }
         Ok(n) if (BUILT + 1..=most).contains(&n) => Some(n),
         _ => {
             tracing::warn!("recording threads: LARP_SUBRENDER_WORKERS={text} is not {BUILT} to {most}; the title keeps its {BUILT}");

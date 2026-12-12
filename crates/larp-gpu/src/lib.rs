@@ -32,6 +32,7 @@ mod sparse;
 pub mod cardmem;
 mod hostmem;
 mod cold_skip;
+mod copyheaps;
 mod cullfirst;
 mod ownedslab;
 mod poolheap;

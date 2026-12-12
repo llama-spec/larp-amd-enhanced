@@ -74,19 +74,27 @@ pub(crate) const GRAPHICS: usize = 0;
 /// The host queue of the title's compute queues.
 pub(crate) const COMPUTE: usize = 1;
 
-/// `LARP_REAL_ASYNC_COMPUTE=1`: run the title's compute queues on a true
-/// hardware `D3D12_COMMAND_LIST_TYPE_COMPUTE` (ACE) queue instead of a second
-/// `DIRECT` queue, when two queues and late submissions are active.
+/// Hardware `D3D12_COMMAND_LIST_TYPE_COMPUTE` (ACE) queue for the title's
+/// compute submissions instead of a second `DIRECT` queue, when two queues
+/// and late submissions are active. Default ON (matching `jaxe`); disable
+/// with `LARP_REAL_ASYNC_COMPUTE=0` or `LARP_ASYNC_COMPUTE=0`.
+/// Note: the title itself only submits to its compute queues when using its
+/// native 5 recording threads (`LARP_SUBRENDER_WORKERS=5` or `<= 12` logical
+/// processors).
 pub(crate) fn real_async_compute() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     let asked = *ON.get_or_init(|| {
-        let on = std::env::var_os("LARP_REAL_ASYNC_COMPUTE")
-            .is_some_and(|v| v == "1" || v.eq_ignore_ascii_case("on"));
-        if on {
-            tracing::info!(
-                "host queues: hardware COMPUTE (ACE) queue enabled (LARP_REAL_ASYNC_COMPUTE=1)"
-            );
-        }
+        let off = |var: &str| {
+            std::env::var_os(var).is_some_and(|v| {
+                let s = v.to_string_lossy();
+                matches!(s.trim().to_ascii_lowercase().as_str(), "0" | "off" | "false" | "no")
+            })
+        };
+        let on = !off("LARP_REAL_ASYNC_COMPUTE") && !off("LARP_ASYNC_COMPUTE");
+        tracing::info!(
+            on,
+            "host queues: hardware COMPUTE (ACE) queue (off with LARP_REAL_ASYNC_COMPUTE=0 or LARP_ASYNC_COMPUTE=0)"
+        );
         on
     });
     asked && !one() && crate::host::late()

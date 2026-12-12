@@ -714,13 +714,14 @@ fn quad_variant_waits() -> bool {
     })
 }
 
-/// Opt-in (`LARP_COMPILE_ASYNC=1`): in-world non-lasting graphics pipelines
+/// Default ON (`LARP_COMPILE_ASYNC=0` turns it off; blocking first uses
+/// froze the title 250-600 ms each in play): in-world non-lasting graphics pipelines
 /// compile asynchronously on background workers without blocking draws.
 fn compile_async() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| {
-        let on = std::env::var("LARP_COMPILE_ASYNC").ok().is_some_and(|v| {
-            matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "on" | "true" | "yes")
+        let on = std::env::var("LARP_COMPILE_ASYNC").map_or(true, |v| {
+            !matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "off" | "false" | "no")
         });
         if on {
             tracing::info!(

@@ -22,13 +22,15 @@ const PLACE_COUNT: usize = 26;
 static PLACE_US: [AtomicU64; PLACE_COUNT] = [const { AtomicU64::new(0) }; PLACE_COUNT];
 static PLACE_CALLS: [AtomicU64; PLACE_COUNT] = [const { AtomicU64::new(0) }; PLACE_COUNT];
 
-const SUB_COUNT: usize = 16;
+const SUB_COUNT: usize = 24;
 static SUB_US: [AtomicU64; SUB_COUNT] = [const { AtomicU64::new(0) }; SUB_COUNT];
 static SUB_CALLS: [AtomicU64; SUB_COUNT] = [const { AtomicU64::new(0) }; SUB_COUNT];
 const SUB_NAMES: [&str; SUB_COUNT] = [
     "mips_take", "tex_rec", "tex_mirror", "copy_send", "sparse_send", "readback_up",
     "copy_trim", "copy_open", "copy_rec", "copy_exec",
     "mips_rec", "mips_remake", "tex_take", "tex_prep", "tex_mirrors", "tex_linger",
+    "open_uses", "tex_join", "tex_work",
+    "tex_make", "tex_gwait", "tex_list", "tex_close", "tex_after",
 ];
 
 pub(crate) const SUB_MIPS_TAKE: usize = 0;
@@ -47,6 +49,22 @@ pub(crate) const SUB_TEX_TAKE: usize = 12;
 pub(crate) const SUB_TEX_PREP: usize = 13;
 pub(crate) const SUB_TEX_MIRRORS: usize = 14;
 pub(crate) const SUB_TEX_LINGER: usize = 15;
+/// The submitting thread drains its lists' open uses (`Host::drain_open_uses`).
+pub(crate) const SUB_OPEN_USES: usize = 16;
+/// The submitting thread waits for the `larp-texsend` thread.
+pub(crate) const SUB_TEX_JOIN: usize = 17;
+/// The `larp-texsend` thread's whole `texture_send`.
+pub(crate) const SUB_TEX_WORK: usize = 18;
+/// `Host::texture_send`: host textures made for the drain.
+pub(crate) const SUB_TEX_MAKE: usize = 19;
+/// `Host::texture_send`: the graphics queue put behind compute flights.
+pub(crate) const SUB_TEX_GWAIT: usize = 20;
+/// `Host::texture_send`: a small list taken.
+pub(crate) const SUB_TEX_LIST: usize = 21;
+/// `Host::texture_send`: the list closed.
+pub(crate) const SUB_TEX_CLOSE: usize = 22;
+/// `Host::texture_send`: what follows the list (sent marks, keeping, retiring).
+pub(crate) const SUB_TEX_AFTER: usize = 23;
 
 pub(crate) struct SubGuard(Option<(usize, Instant)>);
 

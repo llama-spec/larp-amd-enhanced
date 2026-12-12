@@ -498,26 +498,30 @@ impl Shader {
         // 5090). Clamped, the access is still past every host buffer, which
         // is bounded as before.
         let bounded: Vec<V>;
-        let args = match opcode {
-            // rawBufferLoad, rawBufferStore: bytes. bufferLoad, bufferStore:
-            // elements of at most 16 bytes. atomicCompareExchange, atomicBinOp:
-            // the first coordinate.
-            139 | 140 | 68 | 69 | 79 | 78 => {
-                let at = if opcode == 78 { 2 } else { 1 };
-                let most = if matches!(opcode, 68 | 69) { 0x07ff_ffff } else { 0x7fff_ffc0 };
-                let i32t = self.t.i32;
-                if args.len() > at && self.m.type_of(args[at]) == i32t {
-                    let last = self.m.i32(most);
-                    let v = self.op(block, "binary.i32", Attr::ReadNone, i32t, 40, &[args[at], last]);
-                    let mut all = args.to_vec();
-                    all[at] = v;
-                    bounded = all;
-                    &bounded[..]
-                } else {
-                    args
+        let args = if super::shader_opt() & super::OPT_NO_BUF_CLAMP != 0 {
+            args
+        } else {
+            match opcode {
+                // rawBufferLoad, rawBufferStore: bytes. bufferLoad, bufferStore:
+                // elements of at most 16 bytes. atomicCompareExchange, atomicBinOp:
+                // the first coordinate.
+                139 | 140 | 68 | 69 | 79 | 78 => {
+                    let at = if opcode == 78 { 2 } else { 1 };
+                    let most = if matches!(opcode, 68 | 69) { 0x07ff_ffff } else { 0x7fff_ffc0 };
+                    let i32t = self.t.i32;
+                    if args.len() > at && self.m.type_of(args[at]) == i32t {
+                        let last = self.m.i32(most);
+                        let v = self.op(block, "binary.i32", Attr::ReadNone, i32t, 40, &[args[at], last]);
+                        let mut all = args.to_vec();
+                        all[at] = v;
+                        bounded = all;
+                        &bounded[..]
+                    } else {
+                        args
+                    }
                 }
+                _ => args,
             }
-            _ => args,
         };
         let mut params = vec![self.t.i32];
         params.extend(args.iter().map(|&a| self.m.type_of(a)));

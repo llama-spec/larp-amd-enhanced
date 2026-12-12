@@ -86,10 +86,12 @@ fn dxc() -> PathBuf {
     "dxc".into()
 }
 
-/// Strips SPIRV-Cross inlined `v_mul_legacy_f32` zero-guards and `-0`
-/// `v_max_f32`/`v_min_f32` sign-bit tie-breakers so dxc/amdxc64 emit native
-/// 1-op multiply/min/max and contract FMAs.
-fn strip_legacy_guards(src: &str, keep_mul_legacy: bool) -> Option<String> {
+/// Strips SPIRV-Cross inlined `v_mul_legacy_f32` zero-guards, `-0`
+/// `v_max_f32`/`v_min_f32` sign-bit tie-breakers, and (unless
+/// `keep_buf_clamp`) `min(offset, 2147483584u)` (`0x7fffffc0`) raw-buffer
+/// offset clamps so dxc/amdxc64 emit native 1-op ALU, contract FMAs, and fold
+/// constant offsets directly into RDNA buffer loads.
+fn strip_legacy_guards(src: &str, keep_mul_legacy: bool, keep_buf_clamp: bool) -> Option<String> {
     let bytes = src.as_bytes();
     let n = bytes.len();
     let mut out = String::with_capacity(n);
@@ -111,11 +113,63 @@ fn strip_legacy_guards(src: &str, keep_mul_legacy: bool) -> Option<String> {
                 continue;
             }
         }
+        if !keep_buf_clamp
+            && bytes[i] == b'm'
+            && src[i..].starts_with("min(")
+            && (i == 0 || !(bytes[i - 1].is_ascii_alphanumeric() || bytes[i - 1] == b'_'))
+            && let Some((inner, end)) = match_buf_clamp(src, i)
+        {
+            out.push_str("uint(");
+            if let Some(nested) = strip_legacy_guards(inner, keep_mul_legacy, keep_buf_clamp) {
+                out.push_str(&nested);
+            } else {
+                out.push_str(inner);
+            }
+            out.push(')');
+            i = end;
+            changed = true;
+            continue;
+        }
         let ch = src[i..].chars().next().unwrap();
         out.push(ch);
         i += ch.len_utf8();
     }
     changed.then_some(out)
+}
+
+/// Matches `min(<arg1>, 2147483584u)` (or `0x7fffffc0u`) with balanced
+/// parentheses and returns `(<arg1>, end_byte_offset)`.
+fn match_buf_clamp<'a>(src: &'a str, start: usize) -> Option<(&'a str, usize)> {
+    let bytes = src.as_bytes();
+    let mut i = start + 4; // right after "min("
+    let mut depth = 1usize;
+    let mut comma: Option<usize> = None;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'(' => depth += 1,
+            b')' => {
+                depth -= 1;
+                if depth == 0 {
+                    let c = comma?;
+                    let arg2 = src[c + 1..i].trim();
+                    if arg2 == "2147483584u" || arg2.eq_ignore_ascii_case("0x7fffffc0u") {
+                        return Some((src[start + 4..c].trim(), i + 1));
+                    }
+                    return None;
+                }
+            }
+            b',' if depth == 1 => {
+                if comma.is_some() {
+                    return None;
+                }
+                comma = Some(i);
+            }
+            b'\n' => return None,
+            _ => {}
+        }
+        i += 1;
+    }
+    None
 }
 
 fn match_no_parens_until<'a>(s: &'a str, needle: &str) -> Option<&'a str> {
@@ -150,7 +204,15 @@ fn match_neg_zero_guard(src: &str, start: usize) -> Option<usize> {
 
 /// One file compiled; written beside the output and renamed, so a reader
 /// never sees half a file, and on failure the old output stays.
-fn compile(dxc: &Path, from: &Path, to: &Path, profile: &str, keep_precise: bool, include_dir: &Path) -> Result<(), String> {
+fn compile(
+    dxc: &Path,
+    from: &Path,
+    to: &Path,
+    profile: &str,
+    keep_precise: bool,
+    keep_buf_clamp: bool,
+    include_dir: &Path,
+) -> Result<(), String> {
     let part = to.with_extension("dxil.part");
     let mut temp_src: Option<PathBuf> = None;
     let input: &Path = if !keep_precise {
@@ -158,7 +220,7 @@ fn compile(dxc: &Path, from: &Path, to: &Path, profile: &str, keep_precise: bool
             // Preserve 0*Inf=0 (v_mul_legacy_f32) on inline ray-tracing and water
             // volumetric shaders where rsqrt(0)/barycentric/t_max products can hit Inf.
             let keep_mul_legacy = text.contains("TraceRayInline") || text.contains("group_sums");
-            if let Some(stripped) = strip_legacy_guards(&text, keep_mul_legacy) {
+            if let Some(stripped) = strip_legacy_guards(&text, keep_mul_legacy, keep_buf_clamp) {
                 let p = to.with_extension("opt.hlsl");
                 std::fs::write(&p, stripped).map_err(|e| format!("{}: {e}", p.display()))?;
                 temp_src = Some(p);
@@ -202,14 +264,16 @@ fn replacements() {
     println!("cargo:rerun-if-changed={}", out.display());
     println!("cargo:rerun-if-env-changed=DXC");
     println!("cargo:rerun-if-env-changed=LARP_REPLACE_PRECISE");
+    println!("cargo:rerun-if-env-changed=LARP_REPLACE_BUF_CLAMP");
     let keep_precise = std::env::var_os("LARP_REPLACE_PRECISE").is_some_and(|v| v == "1");
+    let keep_buf_clamp = std::env::var_os("LARP_REPLACE_BUF_CLAMP").is_some_and(|v| v == "1");
     let Ok(entries) = std::fs::read_dir(&sources) else {
         return;
     };
     let mut files: Vec<PathBuf> = entries.flatten().map(|e| e.path()).collect();
     files.sort();
     std::fs::create_dir_all(&out).unwrap_or_else(|e| panic!("{}: {e}", out.display()));
-    let mut include = None;
+    let mut include = modified(&Path::new(env!("CARGO_MANIFEST_DIR")).join("build.rs"));
     newest_include(&shaders, &mut include);
     let mut compiler: Option<PathBuf> = None;
     let mut failed: Vec<String> = Vec::new();
@@ -240,7 +304,15 @@ fn replacements() {
         if modified(&to).is_some_and(|made| Some(made) >= from && Some(made) >= include) {
             continue;
         }
-        if let Err(e) = compile(compiler.get_or_insert_with(dxc), path, &to, profile, keep_precise, &sources) {
+        if let Err(e) = compile(
+            compiler.get_or_insert_with(dxc),
+            path,
+            &to,
+            profile,
+            keep_precise,
+            keep_buf_clamp,
+            &sources,
+        ) {
             failed.push(e);
         }
     }

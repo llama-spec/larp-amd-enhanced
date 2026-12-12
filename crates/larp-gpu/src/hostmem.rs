@@ -380,7 +380,11 @@ static OVER: AtomicBool = AtomicBool::new(false);
 /// Once a second (the frame line's): writes the account's line every
 /// [`EVERY`], and at once when the card's use first passes its budget.
 pub(crate) fn second() {
-    if !tracing::enabled!(tracing::Level::DEBUG) { return; }
+    let debug = tracing::enabled!(tracing::Level::DEBUG);
+    let profile = crate::submitzones::profile_on();
+    if !debug && !profile {
+        return;
+    }
     let start = *START.get_or_init(Instant::now);
     let now = start.elapsed().as_millis() as u64;
     let groups = crate::host::host().and_then(|h| h.video_memory_groups());
@@ -391,7 +395,45 @@ pub(crate) fn second() {
         return;
     }
     WRITTEN.store(now, Ordering::Relaxed);
-    line(groups, passed);
+    if debug {
+        line(groups, passed);
+    } else if profile {
+        profile_line(groups, passed);
+    }
+}
+
+/// Compact VRAM summary emitted at INFO every [`EVERY`] (and immediately when
+/// VRAM exceeds DXGI budget) under `LARP_SUBMIT_PROFILE=1`.
+fn profile_line(groups: Option<[[u64; 4]; 2]>, passed: bool) {
+    let mb = |b: u64| b >> 20;
+    let a = now();
+    let card = a.total(Place::Card);
+    let (used_mb, budget_mb, shared_mb, unattr_mb) = match groups {
+        Some([own, shared]) => (
+            mb(own[1]),
+            mb(own[0]),
+            mb(shared[1]),
+            (own[1] as i64 - card as i64) / (1 << 20),
+        ),
+        None => (mb(card), 0, 0, 0),
+    };
+    tracing::info!(
+        "vram profile (LARP_SUBMIT_PROFILE){}: used {} / budget {} MB, shared {} MB | streamed {} textures {} alias {} copies {} geom {} rt {} fg {} free {} (streamed_free {}) unattributed {} MB",
+        if passed { " [OVER BUDGET]" } else { "" },
+        used_mb,
+        budget_mb,
+        shared_mb,
+        mb(a.pools[Pool::Streamed as usize][Place::Card as usize]),
+        mb(a.pools[Pool::Textures as usize][Place::Card as usize]),
+        mb(a.pools[Pool::AliasPool as usize][Place::Card as usize]),
+        mb(a.pools[Pool::Copies as usize][Place::Card as usize]),
+        mb(a.pools[Pool::Geometry as usize][Place::Card as usize]),
+        mb(a.pools[Pool::RayTracing as usize][Place::Card as usize]),
+        mb(a.pools[Pool::FrameGen as usize][Place::Card as usize]),
+        mb(a.free[0]),
+        mb(a.streamed_free),
+        unattr_mb,
+    );
 }
 
 /// The account's line. The kept mip textures' bytes in it are read under

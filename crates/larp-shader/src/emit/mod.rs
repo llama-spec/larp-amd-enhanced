@@ -248,14 +248,17 @@ pub fn join_edges() -> bool {
 /// does).
 pub fn shader_opt() -> u32 {
     static PASSES: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
-    let asked = *PASSES.get_or_init(|| parse_shader_opt(std::env::var("LARP_SHADER_OPT").ok().as_deref()));
+    let mut active = *PASSES.get_or_init(|| parse_shader_opt(std::env::var("LARP_SHADER_OPT").ok().as_deref()));
     // A host device without native 16-bit operations drops the native f16 bits
     // and falls back to exact bit-level rounding.
     if HOST_NATIVE_16BIT.load(std::sync::atomic::Ordering::Relaxed) == NO {
-        asked & !OPT_F16_MASK
-    } else {
-        asked
+        active &= !OPT_F16_MASK;
     }
+    // Keep the NVIDIA/vkd3d-proton buffer-offset UMin clamp on non-AMD hosts.
+    if !lower::host_is_amd() {
+        active &= !OPT_NO_BUF_CLAMP;
+    }
+    active
 }
 
 /// Exact legacy multiply (`0 * anything = 0`) as plain product (diagnostic, not exact).
@@ -288,6 +291,12 @@ pub const OPT_F16_OPS: u32 = 65536;
 /// `fptrunc` rounds toward zero (AMD RDNA).
 pub const OPT_F16_RNE: u32 = 131072;
 
+/// Skip the NVIDIA/vkd3d-proton per-load `umin(offset, 0x7fff_ffc0)` buffer-offset
+/// clamp on Windows AMD hosts where D3D12 SRD hardware bounds checking already returns
+/// zero / drops out-of-bounds accesses, allowing `amdxc64` to fold constant offsets
+/// directly into hardware addressing modes. Automatically stripped on non-AMD hosts.
+pub const OPT_NO_BUF_CLAMP: u32 = 262144;
+
 const OPT_F16_MASK: u32 = OPT_NATIVE_F16 | OPT_F16_WIDEN | OPT_F16_OPS | OPT_F16_RNE;
 
 const OPT_EXTRA: u32 = OPT_PLAIN_LEGACY_MUL
@@ -295,13 +304,15 @@ const OPT_EXTRA: u32 = OPT_PLAIN_LEGACY_MUL
     | OPT_MINMAX_CONST
     | OPT_PLAIN_MINMAX
     | OPT_MINMAX_EQUAL
-    | OPT_F16_MASK;
+    | OPT_F16_MASK
+    | OPT_NO_BUF_CLAMP;
 
-/// Default exact shader optimization mask (all bitcode passes + exact native FP16
-/// ops with RNE correction; `OPT_MINMAX_EQUAL` stays opt-in to avoid RDNA 4 hangs,
-/// and native f16 bits are automatically stripped when `set_host_native_16bit(false)`).
+/// Default shader optimization mask (all bitcode passes + full native FP16 ops,
+/// `fpext` widening, RNE correction, and AMD hardware SRD bounds without software
+/// per-load offset clamping). Non-AMD hosts automatically strip `OPT_NO_BUF_CLAMP`,
+/// and devices without `Native16BitShaderOpsSupported` automatically strip `OPT_F16_MASK`.
 pub const DEFAULT_SHADER_OPT: u32 =
-    bitcode::opt::ALL | OPT_NATIVE_F16 | OPT_F16_OPS | OPT_F16_RNE;
+    bitcode::opt::ALL | OPT_NATIVE_F16 | OPT_F16_WIDEN | OPT_F16_OPS | OPT_F16_RNE | OPT_NO_BUF_CLAMP;
 
 /// Whether the host device runs native 16-bit operations: 0 = unspecified (offline tool: yes),
 /// 1 = yes, 2 = no.
@@ -1598,7 +1609,7 @@ mod opt_bits_tests {
     fn shader_opt_bits_do_not_overlap_and_parse_cleanly() {
         assert_eq!(bitcode::opt::ALL & OPT_EXTRA, 0);
         assert_eq!(parse_shader_opt(None), DEFAULT_SHADER_OPT);
-        assert_eq!(DEFAULT_SHADER_OPT, 0x320ff);
+        assert_eq!(DEFAULT_SHADER_OPT, 0x7a0ff);
         assert_eq!(parse_shader_opt(Some("0xff")), bitcode::opt::ALL);
         assert_eq!(parse_shader_opt(Some("255")), bitcode::opt::ALL);
         assert_eq!(

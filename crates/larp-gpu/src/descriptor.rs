@@ -311,6 +311,35 @@ pub(crate) fn unmake_shown(handle: u64, texture: &windows::Win32::Graphics::Dire
 
 /// Gives back dynamic slots of the host heap behind the title heap at
 /// `heap`, if that heap still exists.
+/// Gives back dynamic slot ranges across all referenced heaps under one
+/// `SHADER_HEAPS` read lock and one per-heap lock.
+pub(crate) fn release_dynamic_batch(ranges: &[(usize, u32, u32)]) {
+    if ranges.is_empty() {
+        return;
+    }
+    let heaps = SHADER_HEAPS.read().unwrap_or_else(|e| e.into_inner());
+    let mut handled: [usize; 4] = [0; 4];
+    let mut handled_len = 0usize;
+    let mut overflow: Vec<usize> = Vec::new();
+    for &(heap, _, _) in ranges {
+        if handled[..handled_len].contains(&heap) || overflow.contains(&heap) {
+            continue;
+        }
+        if handled_len < handled.len() {
+            handled[handled_len] = heap;
+            handled_len += 1;
+        } else {
+            overflow.push(heap);
+        }
+        if heaps.iter().any(|&(_, _, h)| h == heap)
+            // SAFETY: registered heaps are live (removed when dropped, guarded by `SHADER_HEAPS.read()`).
+            && let Some(Some(host)) = unsafe { &*(heap as *const Heap) }.host.get()
+        {
+            host.release_batch(ranges, heap);
+        }
+    }
+}
+
 pub(crate) fn release_dynamic(heap: usize, first: u32, n: u32) {
     let heaps = SHADER_HEAPS.read().unwrap_or_else(|e| e.into_inner());
     if heaps.iter().any(|&(_, _, h)| h == heap)
@@ -325,6 +354,12 @@ impl Drop for Heap {
     fn drop(&mut self) {
         let at = std::ptr::from_ref::<Heap>(self) as usize;
         shader_heaps_change(|heaps| heaps.retain(|&(_, _, h)| h != at));
+        // Both caches are keyed by the host heap's address, which a later
+        // heap may be given: they go with this one (upstream #1836).
+        if let Some(Some(host)) = self.host.get() {
+            crate::draw::forget_heap(host);
+            crate::memory::forget_heap(host);
+        }
     }
 }
 

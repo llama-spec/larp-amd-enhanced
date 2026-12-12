@@ -244,10 +244,12 @@ pub(crate) fn behind(
     // Behind the runs' lists each is in the layouts they leave it in
     // (`crate::host` applied them as it took the lists): taken to where a
     // copy reads it, where those do not hold that, and back.
+    let compute_queue = last.alloc_kind() == crate::allocators::COMPUTE;
     let mut to = Vec::new();
     let mut from = Vec::new();
     for copy in &sources {
-        let (there, back) = crate::barriers::bracket(copy, crate::barriers::ACCESS_COPY_SOURCE);
+        let (there, back) =
+            crate::barriers::bracket_for_queue(copy, crate::barriers::ACCESS_COPY_SOURCE, compute_queue);
         if !there.is_empty() {
             moved.push(Arc::as_ptr(copy) as usize);
         }

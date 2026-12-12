@@ -385,9 +385,9 @@ impl Feed {
         let new_at = (from - start) as u64;
         // Fast path: extend the immediately preceding queued upload in-place
         // in the current staging arena when adjacent or within a 64-byte
-        // cache-line gap (and no `cards_own` range lies in the gap). Keeps
-        // write-combined copies on the announcing threads while cutting
-        // `CopyBufferRegion` counts and `copy_trim` work on the submit thread.
+        // cache-line gap (without crossing `cards_own` ranges). Keeping the
+        // gap bounded to one cache line avoids reading unannounced neighboring
+        // GPU-written or concurrently-modified allocations into `fed_buffer`.
         const INLINE_COALESCE_GAP: u64 = 64;
         if let Some(last) = self.queued.last_mut()
             && let Some(arena_idx) = last.arena

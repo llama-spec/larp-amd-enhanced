@@ -2026,7 +2026,8 @@ impl Shadow {
         });
         let buffer = match pooled {
             Some(buffer) => buffer,
-            None => host()?.uav_buffer(crate::hostmem::Pool::Copies, size)?,
+            None => crate::copyheaps::buffer(size, |heap, offset| host()?.uav_buffer_from(heap, offset, size))
+                .or_else(|| host()?.uav_buffer(crate::hostmem::Pool::Copies, size))?,
         };
         crate::host::name(&buffer, || format!("title memory {start:#x}+{len:#x}, the GPU's"));
         // SAFETY: a live buffer.
@@ -2198,7 +2199,8 @@ impl Shadow {
     fn uploaded_copy(object: Arc<crate::bufobj::Object>) -> Option<Shadow> {
         let (start, len) = (object.start as u64, object.len as u64);
         let size = len.next_multiple_of(1 << 16);
-        let buffer = host()?.uav_buffer(crate::hostmem::Pool::Copies, size)?;
+        let buffer = crate::copyheaps::buffer(size, |heap, offset| host()?.uav_buffer_from(heap, offset, size))
+            .or_else(|| host()?.uav_buffer(crate::hostmem::Pool::Copies, size))?;
         crate::host::name(&buffer, || format!("buffer object {start:#x}+{len:#x}, uploaded"));
         // SAFETY: a live buffer.
         let gpu = unsafe { buffer.GetGPUVirtualAddress() };
@@ -4030,6 +4032,37 @@ pub(crate) fn owned_sends(number: u64) -> Vec<OwnedSend> {
         s.staging.taken(send.arena, number);
     }
     sends
+}
+
+/// The title placed its alias pool again at `[from, to)`
+/// (`crate::regions` `pool_replaced`): the copies of memory the GPU owns
+/// ([`Shadow::owned_copy`]) of the title buffers that start there, made for
+/// the earlier placement (most in its layout's heaps, `crate::poolheap`),
+/// are let go (retired past running submissions); a buffer used again gets
+/// a new copy at its next use. How many, and their bytes.
+pub(crate) fn pool_replaced(from: u64, to: u64) -> [u64; 2] {
+    let mut gone: Vec<Arc<Shadow>> = Vec::new();
+    {
+        let mut map = buffers_mut();
+        for (&(start, _), entry) in map.range_mut((from, 0)..(to, 0)) {
+            let own = entry.shadow.as_ref().is_some_and(|s| {
+                s.owned && !s.taken && !s.fed && !s.pieces && !s.window && s.uploaded.is_none()
+            });
+            if !own {
+                continue;
+            }
+            if let Some(old) = entry.shadow.take() {
+                crate::descriptor::stage::changed(start, entry.end);
+                gone.push(old);
+            }
+        }
+    }
+    let n = gone.len() as u64;
+    let bytes = gone.iter().map(|s| s.len).sum();
+    for old in gone {
+        crate::host::retire(old);
+    }
+    [n, bytes]
 }
 
 /// The title released it; lists that still hold its copy keep it alive.

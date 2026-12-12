@@ -1399,6 +1399,48 @@ impl HostHeap {
     /// returned).
     ///
     /// [`dynamic`]: HostHeap::dynamic
+    /// Gives back every range `(h, first, n)` in `ranges` belonging to
+    /// `target_heap` under a single `self.next` lock acquisition.
+    pub(crate) fn release_batch(&self, ranges: &[(usize, u32, u32)], target_heap: usize) {
+        let mut released_slots = 0u32;
+        let mut kept_ranges: Vec<(usize, usize)> = Vec::new();
+        {
+            let mut guard = self.next.lock().unwrap_or_else(|e| e.into_inner());
+            for &(h, first, n) in ranges {
+                if h != target_heap {
+                    continue;
+                }
+                let Some(at) = first.checked_sub(self.dynamic_base) else {
+                    continue;
+                };
+                let end = at.saturating_add(n).min(self.dynamic) as usize;
+                let Some(slots) = guard.1.get_mut(at as usize..end) else {
+                    continue;
+                };
+                let given = slots.iter().filter(|taken| **taken).count() as u32;
+                released_slots += given;
+                slots.fill(false);
+                let from = (self.dynamic_base + at) as usize;
+                let to = from + end.saturating_sub(at as usize);
+                if from < to {
+                    kept_ranges.push((from, to));
+                }
+            }
+            if released_slots > 0 {
+                self.free.fetch_add(released_slots, std::sync::atomic::Ordering::Relaxed);
+                self.too_long.store(u32::MAX, std::sync::atomic::Ordering::Relaxed);
+            }
+        }
+        for (from, to) in kept_ranges {
+            for slot in self.kept.get(from..to).into_iter().flatten() {
+                let old = slot.lock().unwrap_or_else(|e| e.into_inner()).take();
+                if let Some(old) = old {
+                    crate::host::retire(old);
+                }
+            }
+        }
+    }
+
     pub(crate) fn release(&self, first: u32, n: u32) {
         let Some(at) = first.checked_sub(self.dynamic_base) else {
             return;
