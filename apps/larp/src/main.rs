@@ -165,7 +165,38 @@ enum Console {
     SeriesS,
 }
 
+/// Folders shipped beside the executable stand in for the paths a
+/// variable would name, when that variable is not set: `fsr` and `dlss`
+/// (the upscalers' libraries), `data` and `cache` (a portable install).
+/// Each is looked for in the executable's folder, its `bin` folder and the
+/// folder above (a release root with `bin\larp.exe`). The replacement
+/// shaders' folder is found the same way by `larp_gpu` itself.
+fn bundled_defaults() {
+    let Ok(exe) = std::env::current_exe() else { return };
+    let Some(at) = exe.parent() else { return };
+    let roots: Vec<&std::path::Path> = [Some(at), at.parent()].into_iter().flatten().collect();
+    for (var, sub) in [
+        ("LARP_FSR_PATH", "fsr"),
+        ("LARP_DLSS_PATH", "dlss"),
+        ("LARP_DATA_DIR", "data"),
+        ("LARP_CACHE_DIR", "cache"),
+    ] {
+        if std::env::var_os(var).is_some_and(|v| !v.is_empty()) {
+            continue;
+        }
+        let found = roots
+            .iter()
+            .flat_map(|r| [r.join(sub), r.join("bin").join(sub)])
+            .find(|d| d.is_dir());
+        if let Some(dir) = found {
+            // SAFETY: the first thing `main` does, before any thread is made.
+            unsafe { std::env::set_var(var, dir) };
+        }
+    }
+}
+
 fn main() -> Result<()> {
+    bundled_defaults();
     larp_core::logging::init();
     larp_tracy::thread_name("larp-main");
     larp_tracy::wait_for_profiler();
