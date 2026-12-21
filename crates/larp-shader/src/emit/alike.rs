@@ -28,13 +28,13 @@
 //! bits): a branch on such a scalar counts as one at which lanes may part, so no barrier is
 //! put behind it.
 //!
-//! Only used for the programs `by_hash` names (`by_hash::ALIKE`).
+//! Also used to remove redundant first-lane reads when a compute wave runs natively.
 
 use std::collections::{HashMap, HashSet};
 
 use super::wave::{self, Shape};
 use crate::gfx10::{Fields, Operand};
-use crate::ir::{EXEC, Inst, Program, Reg, Value};
+use crate::ir::{EXEC, Inst, Program, Reg, VCC, Value};
 use crate::structure::{Atom, Bool, LaneExit, Structured};
 
 /// A natural loop: its blocks, and its blocks that end in a branch with a way out.
@@ -61,6 +61,8 @@ pub(super) struct Alike {
     regions: Vec<(usize, Vec<bool>)>,
     /// Per block: every lane of the console wave that has not ended runs it together.
     pub all: Vec<bool>,
+    /// The `v_readfirstlane` results that are the lane's own value (`find`'s `own_reads`).
+    own: Vec<Value>,
 }
 
 impl Alike {
@@ -78,24 +80,177 @@ impl Alike {
         }
     }
 
-    /// The branches (by block) at which lanes may part whose regions hold a block of `needs`,
-    /// or `None` if one of them is not a branch on a lane mask (the wave's decision is then
-    /// not one the halves can vote on).
-    pub(super) fn branches_around(&self, st: &Structured, needs: &[usize]) -> Option<Vec<usize>> {
+    /// The branches on lane masks (by block) to take by the whole wave next: those at which
+    /// lanes may part whose regions hold a block of `needs`, and those whose regions hold a
+    /// place where a scalar that such a region's branch goes by is made ([`Alike::makers`]).
+    ///
+    /// A branch on a scalar the lanes do not hold alike is not one the halves can vote on. It
+    /// may only be so because the wave does not stand together where the scalar is made (a
+    /// first-lane read behind a branch on a lane mask, a wave OR that steers the loop the
+    /// branch closes): the branches on lane masks around those places are taken by the wave
+    /// first, and the branch is looked at again.
+    pub(super) fn branches_around(
+        &self,
+        p: &Program,
+        st: &Structured,
+        needs: &[usize],
+    ) -> Option<Vec<usize>> {
+        let wave_any = |d: usize| st.wave_any.get(d).copied().flatten().is_some();
         let mut out = Vec::new();
+        let mut made = vec![false; p.blocks.len()];
+        let mut seen = HashSet::new();
         for (d, region) in &self.regions {
-            if !self.together[*d] && needs.iter().any(|&b| region.get(b).copied().unwrap_or(false)) {
-                // A branch on a scalar the lanes do not hold alike is not one the halves can
-                // vote on. It may only be so because the wave does not stand together where
-                // the scalar is made (a wave OR that steers the loop the branch closes): the
-                // branches on lane masks are taken by the wave first, and it is looked at
-                // again.
-                if st.wave_any.get(*d).copied().flatten().is_some() {
-                    out.push(*d);
+            if self.together[*d]
+                || !needs
+                    .iter()
+                    .any(|&b| region.get(b).copied().unwrap_or(false))
+            {
+                continue;
+            }
+            if wave_any(*d) {
+                out.push(*d);
+            } else if let LaneExit::Branch { when, .. } = st.exits[*d] {
+                for atom in st.bools.support(when) {
+                    if let Atom::Uniform(v) | Atom::Lane(v) = atom
+                        && !self.holds(v, *d)
+                    {
+                        self.makers(p, st, v, &mut made, &mut seen);
+                    }
                 }
             }
         }
+        for (d, region) in &self.regions {
+            if !self.together[*d]
+                && wave_any(*d)
+                && !out.contains(d)
+                && region.iter().zip(&made).any(|(&inside, &m)| inside && m)
+            {
+                out.push(*d);
+            }
+        }
         Some(out)
+    }
+
+    /// Marks in `made` the blocks not every lane runs where the wave would have to stand
+    /// together for `v` to be alike, by the rules [`find`] judges values with: a value a
+    /// whole-wave section leaves by its shape (a reduction over the wave: the section's
+    /// block), any other by [`rule`]: a first-lane or lane read (the halves give it where both
+    /// stand), a mask operation whose SCC or number is read as data, the writer of a lane mask
+    /// a ballot reads, and the blocks a join is reached from. Through the values not alike that
+    /// `v` is made of: operands, not EXEC (it only masks); for a lane mask as an operand, the
+    /// lane bits it stands for. What `rule` takes as alike nowhere ([`alike_nowhere`], and a
+    /// lane's own first-lane read: a waterfall loop's) marks nothing and is not followed.
+    fn makers(
+        &self,
+        p: &Program,
+        st: &Structured,
+        v: Value,
+        made: &mut [bool],
+        seen: &mut HashSet<Value>,
+    ) {
+        let is_mask = |x: Value| st.masks.contains_key(&x) || st.highs.contains_key(&x);
+        let exec = |r: Reg| matches!(r, Reg::S(c) if c == EXEC || c == EXEC + 1);
+        let mut mark = |b: usize| {
+            if !self.all[b] {
+                made[b] = true;
+            }
+        };
+        let mut sections: HashMap<usize, HashMap<usize, wave::Section>> = HashMap::new();
+        let mut work = vec![v];
+        while let Some(v) = work.pop() {
+            // (a value once: SSA values have one writer, and a loop's joins lead back to
+            // values already followed)
+            if !seen.insert(v) {
+                continue;
+            }
+            let Some(&d) = self.def.get(&v) else { continue };
+            let block = &p.blocks[d];
+            if let Some(phi) = block.phis.iter().find(|ph| ph.value == v) {
+                for (&q, &arg) in block.preds.iter().zip(&phi.args) {
+                    mark(q);
+                    if !self.holds(arg, q) {
+                        work.push(arg);
+                    }
+                }
+                continue;
+            }
+            let Some(i) = block
+                .insts
+                .iter()
+                .position(|i| i.writes.iter().any(|w| w.1 == v))
+            else {
+                continue;
+            };
+            let inst = &block.insts[i];
+            let mut from = Vec::new();
+            // inside a whole-wave section: by what the simulation found the value to be, as
+            // `find` judges it (before any rule)
+            let in_block = sections.entry(d).or_insert_with(|| wave::sections(p, d));
+            if let Some((_, sec)) = in_block.iter().find(|(s, sec)| i > **s && i < sec.end) {
+                match sec.shapes.get(&v) {
+                    Some(&Shape::Value(x)) => from.push(x),
+                    // a reduction over the wave: the halves exchange it where both stand
+                    Some(Shape::Active(..) | Shape::ActiveF64(..)) => mark(d),
+                    // a constant is alike, any other shape alike nowhere
+                    _ => {}
+                }
+                work.extend(from.into_iter().filter(|&x| !self.holds(x, d)));
+                continue;
+            }
+            if alike_nowhere(inst) {
+                continue;
+            }
+            match (&inst.fields, inst.name()) {
+                (Fields::Valu(_), "v_readfirstlane_b32") => {
+                    if !self.own.contains(&v) {
+                        mark(d);
+                    }
+                    continue;
+                }
+                (Fields::Valu(_), "v_readlane_b32") => {
+                    mark(d);
+                    continue;
+                }
+                (Fields::Sop { .. }, _)
+                    if inst
+                        .writes
+                        .iter()
+                        .any(|&(r, w)| matches!(r, Reg::S(_)) && (is_mask(w) || exec(r))) =>
+                {
+                    mark(d);
+                    continue;
+                }
+                (Fields::Sop { .. }, _) if super::lower::reads_mask_as_data(st, inst) => {
+                    for &(r, x) in &inst.reads {
+                        if exec(r) || is_mask(x) {
+                            let lo = st.highs.get(&x).copied().unwrap_or(x);
+                            if let Some(&w) = self.def.get(&lo) {
+                                mark(w);
+                            }
+                        } else {
+                            from.push(x);
+                        }
+                    }
+                }
+                _ => {
+                    for &(r, x) in inst.reads.iter().filter(|r| !exec(r.0)) {
+                        let lo = st.highs.get(&x).copied().unwrap_or(x);
+                        match st.masks.get(&lo) {
+                            Some(&m) if matches!(r, Reg::S(_)) && is_mask(x) => {
+                                from.extend(st.bools.support(m).into_iter().filter_map(
+                                    |a| match a {
+                                        Atom::Uniform(u) | Atom::Lane(u) => Some(u),
+                                        _ => None,
+                                    },
+                                ));
+                            }
+                            _ => from.push(x),
+                        }
+                    }
+                }
+            }
+            work.extend(from.into_iter().filter(|&x| !self.holds(x, d)));
+        }
     }
 }
 
@@ -221,6 +376,7 @@ pub(super) fn find(p: &Program, st: &Structured, own_reads: &[Value]) -> Option<
         together: vec![true; n],
         regions,
         all: vec![true; n],
+        own: own_reads.to_vec(),
     };
     loop {
         // the branches the whole wave takes one way, and where it stands together
@@ -380,7 +536,7 @@ fn rule(
         Fields::Smem { .. } => (inst.reads.iter().all(|&(_, x)| a.holds(x, b)), false),
         Fields::Valu(v) => {
             match name {
-                "v_readfirstlane_b32" => {
+                "v_readfirstlane_b32" if v.dpp.is_none() && v.sdwa.is_none() => {
                     if inst.writes.iter().any(|w| own_reads.contains(&w.1)) {
                         return (false, false);
                     }
@@ -396,28 +552,97 @@ fn rule(
                 "v_readlane_b32" => return (a.all[b], false),
                 _ => {}
             }
-            if v.dpp.is_some()
-                || v.sdwa.is_some()
-                || name.starts_with("v_mbcnt")
-                || name.starts_with("v_cmpx")
-                || name.contains("lane")
-            {
+            if alike_nowhere(inst) {
                 return (false, false);
             }
-            // (EXEC named as a source is a lane mask read lane by lane)
-            if v.src.iter().any(|o| matches!(*o, Operand::Scalar { code, .. } if code == EXEC || code == EXEC + 1)) {
-                return (false, false);
-            }
-            let ops = operands();
+            let accumulator = match name {
+                "v_fmac_f32" | "v_mac_f32" | "v_mac_legacy_f32" => {
+                    matches!(v.dst, Some(Operand::Vector { reg, .. })
+                        if inst.read(Reg::V(reg)).is_some_and(|x| a.holds(x, b)))
+                }
+                _ => true,
+            };
+            let lane_bit = if name == "v_cndmask_b32" || name.contains("_co_ci_") {
+                matches!(v.src.get(2), Some(Operand::Scalar { code, .. })
+                    if inst.read(Reg::S(*code)).is_some_and(mask_alike))
+            } else if name.starts_with("v_div_fmas_") {
+                inst.read(Reg::S(VCC)).is_some_and(mask_alike)
+            } else {
+                true
+            };
+            let ops = accumulator && lane_bit && operands();
             (ops && guard(), ops)
         }
         // a load at an address alike in every lane reads one value
-        Fields::Buffer { .. } if name.starts_with("buffer_load_") => (operands() && guard(), false),
-        Fields::Image { .. }
-            if name.starts_with("image_load") || name.starts_with("image_sample") || name.starts_with("image_gather") =>
-        {
+        Fields::Buffer { .. } | Fields::Image { .. } if !alike_nowhere(inst) => {
             (operands() && guard(), false)
         }
         _ => (false, false),
     }
+}
+
+/// Whether [`rule`] takes what `inst` writes as alike nowhere, whatever else is alike and
+/// wherever the wave stands. [`Alike::makers`] neither marks nor follows such a value.
+fn alike_nowhere(inst: &Inst) -> bool {
+    let name = inst.name();
+    match &inst.fields {
+        Fields::Sop { .. } | Fields::Smem { .. } => false,
+        Fields::Valu(v) => {
+            let reads_lane_state = v.src.iter().any(|o| match *o {
+                Operand::Scalar { code, .. } => code == EXEC || code == EXEC + 1,
+                Operand::Const(251 | 252 | 254) => true,
+                _ => false,
+            });
+            !matches!(name, "v_readfirstlane_b32" | "v_readlane_b32")
+                && (v.dpp.is_some()
+                    || v.sdwa.is_some()
+                    || name.starts_with("v_mbcnt")
+                    || name.starts_with("v_cmpx")
+                    || name.starts_with("v_interp")
+                    || name.starts_with("v_movrel")
+                    || matches!(name, "v_swap_b32" | "v_swaprel_b32")
+                    || name.contains("lane")
+                    || reads_lane_state)
+        }
+        Fields::Buffer { .. } => !name.starts_with("buffer_load_"),
+        Fields::Image { .. } => !matches!(
+            name,
+            "image_load"
+                | "image_load_mip"
+                | "image_sample_lz"
+                | "image_sample_lz_o"
+                | "image_sample_l"
+                | "image_sample_c_lz"
+                | "image_sample_d"
+                | "image_sample_d_cl"
+                | "image_gather4_lz"
+                | "image_gather4_lz_o"
+                | "image_gather4_l"
+                | "image_gather4_l_o"
+        ),
+        _ => true,
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn scalar_math_propagates_through_vgprs_without_marking_lane_inputs_uniform() {
+    let code: Vec<_> = [
+        0xD504_0089u32, 0x0000_160F, // v_sub_f32 v137, s15, s11
+        0xD504_008A, 0x0000_1789, // v_sub_f32 v138, v137, s11
+        0x7E18_058A, // v_readfirstlane_b32 s12, v138
+        0xD504_008B, 0x0000_1700, // v_sub_f32 v139, v0, s11
+        0xD52B_008B, 0x0000_160F, // v_fmac_f32 v139, s15, s11
+        0x7E1A_058B, // v_readfirstlane_b32 s13, v139
+        0xBF81_0000, // s_endpgm
+    ]
+    .into_iter()
+    .flat_map(u32::to_le_bytes)
+    .collect();
+    let program = crate::ir::build(&code, false, 140).unwrap();
+    let structured = crate::structure::structure(&program).unwrap();
+    let alike = find(&program, &structured, &[]).unwrap();
+    let insts = &program.blocks[0].insts;
+    assert!(alike.holds(insts[2].read(Reg::V(138)).unwrap(), 0));
+    assert!(!alike.holds(insts[5].read(Reg::V(139)).unwrap(), 0));
 }

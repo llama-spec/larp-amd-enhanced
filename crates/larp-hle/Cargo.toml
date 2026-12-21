@@ -14,17 +14,28 @@ larp-loader.workspace = true
 larp-pe.workspace = true
 larp-formats.workspace = true
 larp-game.workspace = true
+larp-deflate.workspace = true
+larp-opus.workspace = true
+larp-cheats.workspace = true
 opus-pure.workspace = true
 zlib-rs.workspace = true
 blake3.workspace = true
 tracing.workspace = true
 larp-tracy.workspace = true
+# DualSense audio haptics (`gameinput/haptics.rs`, from larpcity/larp).
+windows = { workspace = true, features = [
+    "Win32_Foundation",
+    "Win32_Media_Audio",
+    "Win32_System_Com",
+    "Win32_System_Com_StructuredStorage",
+    "Win32_System_Variant",
+    "Win32_UI_Shell_PropertiesSystem",
+] }
 windows-sys = { workspace = true, features = [
     "Win32_Devices_DeviceAndDriverInstallation",
     "Win32_Devices_HumanInterfaceDevice",
     "Win32_Foundation",
     "Win32_Globalization",
-    "Win32_Graphics_Dwm",
     "Win32_Graphics_Gdi",
     "Win32_Media",
     "Win32_Security",
@@ -38,6 +49,7 @@ windows-sys = { workspace = true, features = [
     "Win32_System_Power",
     "Win32_System_ProcessStatus",
     "Win32_System_Registry",
+    "Win32_System_SystemInformation",
     "Win32_System_Threading",
     "Win32_UI_Input",
     "Win32_UI_Input_KeyboardAndMouse",
@@ -47,7 +59,7 @@ windows-sys = { workspace = true, features = [
 
 [features]
 # Debugging switches (scripted keys and the like).
-diagnostics = ["larp-gpu/diagnostics", "larp-loader/diagnostics"]
+diagnostics = ["larp-gpu/diagnostics", "larp-loader/diagnostics", "windows-sys/Win32_System_Performance"]
 # NVIDIA's Aftermath (`larp-gpu` `aftermath.rs`).
 aftermath = ["larp-gpu/aftermath"]
 

@@ -1,168 +1,270 @@
-//! What the shader cache keys a translation on in place of the translator's
-//! sources ([`crate::SOURCES`]), on a host whose settings the check tool
-//! verified (larp-gpu's `shader_manifest`, `translation-manifest.txt`):
-//!
-//! - [`EPOCH`]: raised by hand for a change to what the translation makes
-//!   on every host.
-//! - [`REVISIONS`]: one for each code path only some hosts take, raised by
-//!   hand for a change to what that path makes. A revision goes into the
-//!   key only on a host that takes its path ([`active`]): a change to the
-//!   RDNA 2 path translates again on RDNA 2 hosts and nowhere else.
-//! - The manifest ([`MANIFEST`]), which the check tool writes and nothing
-//!   else: the sources it verified (a digest, [`crate::SOURCES`]), and for
-//!   each host profile it translated every shader of a corpus with, the
-//!   profile's settings ([`Profile::signature`]), the epoch and revisions
-//!   in effect there ([`revisions_digest`]) and the digest of what was
-//!   made. The tool refuses to write it when a profile's output changed
-//!   and neither the epoch nor a revision in effect there did.
-//!
-//! The cache keys on this only where the manifest is for these very
-//! sources and names the host's settings among its profiles (larp-gpu
-//! `shader_cache`); anywhere else, and after a kept translation was found
-//! to differ from this translator's, it keys on the sources as before: a
-//! change not verified translates everything again instead of serving an
-//! old translation.
+//! Process-wide translation inputs. Per-call strips and promotion scopes
+//! remain in the program key. Manifest framework adapted from ka1qux / Clancy.
+use super::*;
+use std::ffi::OsString;
+use std::sync::{
+    OnceLock, RwLock,
+    atomic::{AtomicU64, Ordering},
+};
+#[path = "../../translation_format.rs"]
+pub mod translation_format;
+pub use translation_format::*;
 
-use std::sync::OnceLock;
+pub const SOURCES_DIGEST: &str = env!("LARP_SHADER_SOURCES_DIGEST");
+pub fn release_build() -> bool {
+    env!("LARP_SHADER_RELEASE") == "1" && !cfg!(debug_assertions)
+}
+pub fn program_id(container: &[u8]) -> u64 {
+    short(blake3::hash(container).as_bytes())
+}
+pub fn manifest() -> Option<&'static Manifest> {
+    static TABLE: OnceLock<Option<Manifest>> = OnceLock::new();
+    TABLE
+        .get_or_init(|| {
+            Manifest::parse(
+                include_str!(concat!(env!("OUT_DIR"), "/translation-manifest.txt")),
+                include_bytes!(concat!(env!("OUT_DIR"), "/translation-digests.bin")),
+                include_bytes!(concat!(env!("OUT_DIR"), "/translation-ids.bin")),
+            )
+            .ok()
+        })
+        .as_ref()
+}
 
-/// Raised for a change to what the translation makes on every host.
-pub const EPOCH: u32 = 1;
-
-/// The code paths only some hosts take, each with its revision ([`active`]
-/// says which a host takes). Raised for a change to what that path makes.
-pub const REVISIONS: &[(&str, u32)] = &[
-    // Programs lowered with the forms for 32-lane waves (`host_uses_wave32`).
-    ("wave32", 1),
-    // A host of 64-lane waves retrying with the 32-lane forms what does not
-    // translate for 64 (`host_runs_wave64`).
-    ("wave64_retry", 1),
-    // Heap indices read as one value for the wave (`heap_first_lane`).
-    ("heap_first_lane", 1),
-    // Programs whose heap indices are marked non-uniform (`heap_nonuniform_programs`).
-    ("heap_nonuniform", 1),
-    // AMD BVH atomic fences (`bvh_fences_enabled`).
-    ("bvh_fences", 1),
-    // `LARP_MESH_COUNTS=exact`.
-    ("mesh_counts_exact", 1),
-    // `LARP_MESH_EDGE_FLAGS=1`.
-    ("mesh_edge_flags", 1),
+pub const LATER_SWITCHES: &[&str] = &[
+    "LARP_HOST_FLOAT",
+    "LARP_AMD_FAST_FP",
+    "LARP_KILLS_GO_ON",
+    "LARP_SHADER_PROFILES",
+    "LARP_SUN_TILE_PACK",
+    "LARP_WATER_TAPS",
+];
+pub const EMULATION: &[&str] = &[
+    "LARP_VIEW_LIMIT",
+    "LARP_HOST_MAX_WAVE",
+    "LARP_HOST_NVIDIA",
+    "LARP_UNCAPPED_VIEWS",
+    "LARP_WARP",
 ];
 
-/// Whether this host takes the path of the revision named `name`; one not
-/// known here is taken everywhere.
-fn takes(name: &str) -> bool {
-    use super::lower;
-    match name {
-        "wave32" => lower::host_uses_wave32(),
-        "wave64_retry" => lower::host_runs_wave64() && !lower::host_uses_wave32(),
-        "heap_first_lane" => lower::heap_first_lane(),
-        "heap_nonuniform" => !lower::heap_nonuniform_programs().is_empty(),
-        "bvh_fences" => lower::bvh_fences_enabled(),
-        "mesh_counts_exact" => lower::mesh_counts_exact(),
-        "mesh_edge_flags" => super::mesh_edge_flags(),
-        _ => true,
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct TranslatorFacts {
+    pub wine: bool,
+    pub join_edges: bool,
+    pub loop_exit: bool,
+    pub uniform_first_lane: bool,
+    pub kill_exclusions: &'static [u64],
+    pub promoted_cbv_shift: bool,
+}
+static FACTS: RwLock<TranslatorFacts> = RwLock::new(TranslatorFacts {
+    wine: false,
+    join_edges: false,
+    loop_exit: false,
+    uniform_first_lane: false,
+    kill_exclusions: &[],
+    promoted_cbv_shift: false,
+});
+static SETTINGS_GEN: AtomicU64 = AtomicU64::new(0);
+pub(super) fn settings_changed() {
+    SETTINGS_GEN.fetch_add(1, Ordering::Release);
+}
+pub fn settings_generation() -> u64 {
+    SETTINGS_GEN.load(Ordering::Acquire)
+}
+pub fn set_translator_facts(facts: TranslatorFacts) {
+    *FACTS.write().unwrap() = facts;
+    settings_changed();
+}
+pub(super) fn translator_facts() -> TranslatorFacts {
+    *FACTS.read().unwrap()
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct EffectiveSettings {
+    pub diagnostics: bool,
+    pub max_wave: u32,
+    pub wave32: bool,
+    pub amd: bool,
+    pub rdna2: bool,
+    pub rx9000: bool,
+    pub nvidia: bool,
+    pub float_bits: u32,
+    pub view_heap: u32,
+    pub view_title: u32,
+    pub facts: TranslatorFacts,
+    pub loop_limit: u32,
+    pub loop_report: bool,
+    pub shader_opt: u32,
+    pub plain_ints: bool,
+    pub classifier_uint: bool,
+    pub coherent_views: bool,
+    pub bvh_fences: bool,
+    pub heap_first_lane: bool,
+    pub promote_bindings: bool,
+    pub root_budget_guard: bool,
+    pub no_live_quads: bool,
+    pub kills: Option<String>,
+    pub switches: Vec<(&'static str, Option<OsString>)>,
+    pub later: Vec<(&'static str, OsString)>,
+    pub profile_file: Option<[u8; 32]>,
+}
+
+pub fn effective_settings() -> EffectiveSettings {
+    loop {
+        let generation = settings_generation();
+        let max_wave = host_max_wave();
+        let s = EffectiveSettings {
+            diagnostics: cfg!(feature = "diagnostics"),
+            max_wave,
+            wave32: max_wave == 32,
+            amd: host_is_amd(),
+            rdna2: host_is_rdna2(),
+            rx9000: host_rx_9000(),
+            nvidia: host_nvidia(),
+            float_bits: host_float_bits(),
+            view_heap: view_heap_limit(),
+            view_title: view_title_limit(),
+            facts: *FACTS.read().unwrap(),
+            loop_limit: loop_limit(),
+            loop_report: loop_report(),
+            shader_opt: shader_opt(),
+            plain_ints: lower::plain_ints_enabled(),
+            classifier_uint: classifier_uint(),
+            coherent_views: coherent_views_enabled(),
+            bvh_fences: bvh_fences_enabled(),
+            heap_first_lane: heap_first_lane_enabled(),
+            promote_bindings: lower::global_promote_bindings_enabled(),
+            root_budget_guard: root_budget_guard(),
+            no_live_quads: no_live_quads(),
+            kills: kills_go_on_key(),
+            switches: crate::SWITCHES
+                .iter()
+                .map(|&name| (name, std::env::var_os(name)))
+                .collect(),
+            later: LATER_SWITCHES
+                .iter()
+                .filter_map(|&name| std::env::var_os(name).map(|v| (name, v)))
+                .collect(),
+            profile_file: by_hash::profile_file_digest(),
+        };
+        if generation == settings_generation() {
+            return s;
+        }
     }
 }
 
-/// The revisions of the paths this host takes, in [`REVISIONS`]' order.
-pub fn active() -> Vec<(&'static str, u32)> {
-    REVISIONS.iter().copied().filter(|&(name, _)| takes(name)).collect()
+fn bytes(out: &mut Vec<u8>, v: &[u8]) {
+    out.extend((v.len() as u64).to_le_bytes());
+    out.extend(v);
 }
-
-/// The epoch and the revisions in effect on this host ([`active`]), as one
-/// digest (hex): the part of the key that stands for the translator's code.
-pub fn revisions_digest() -> String {
-    digest_of(EPOCH, &active())
-}
-
-fn digest_of(epoch: u32, active: &[(&str, u32)]) -> String {
-    let mut hash = blake3::Hasher::new();
-    hash.update(b"larp-shader epoch and revisions\0");
-    hash.update(&epoch.to_le_bytes());
-    for (name, revision) in active {
-        hash.update(name.as_bytes());
-        hash.update(&[0]);
-        hash.update(&revision.to_le_bytes());
+impl EffectiveSettings {
+    pub fn custom(&self) -> bool {
+        self.switches.iter().any(|(_, v)| v.is_some())
+            || !self.later.is_empty()
+            || self.profile_file.is_some()
+            || EMULATION.iter().any(|name| std::env::var_os(name).is_some())
     }
-    hash.finalize().to_hex().to_string()
-}
-
-/// The manifest as the check tool last wrote it.
-pub const MANIFEST: &str = include_str!("../../translation-manifest.txt");
-
-/// What [`MANIFEST`] says.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
-pub struct Manifest {
-    /// The [`crate::SOURCES`] it verified.
-    pub sources: String,
-    /// larp-gpu's `shader_cache.rs` digest it verified (the entries' encoding).
-    pub cache_source: String,
-    /// The corpus's digest and its programs' count.
-    pub corpus: String,
-    pub profiles: Vec<Profile>,
-}
-
-/// One host profile the check tool translated the corpus with.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
-pub struct Profile {
-    pub name: String,
-    /// The digest of the settings the translation read there (larp-gpu
-    /// `shader_cache::host_signature`): a host with the same uses this
-    /// profile's verification.
-    pub signature: String,
-    /// [`revisions_digest`] there.
-    pub revisions: String,
-    /// The digest of every program's translations there.
-    pub outputs: String,
-}
-
-impl Manifest {
-    /// Reads a manifest's text; lines it does not know and `#` comments are
-    /// passed over, so a damaged one verifies nothing.
-    pub fn parse(text: &str) -> Manifest {
-        let mut m = Manifest::default();
-        for line in text.lines().map(str::trim).filter(|l| !l.is_empty() && !l.starts_with('#')) {
-            let words: Vec<&str> = line.split_whitespace().collect();
-            match words.as_slice() {
-                ["sources", v] => m.sources = (*v).to_owned(),
-                ["cache_source", v] => m.cache_source = (*v).to_owned(),
-                ["corpus", v @ ..] => m.corpus = v.join(" "),
-                ["profile", name, "signature", s, "revisions", r, "outputs", o] => m.profiles.push(Profile {
-                    name: (*name).to_owned(),
-                    signature: (*s).to_owned(),
-                    revisions: (*r).to_owned(),
-                    outputs: (*o).to_owned(),
-                }),
-                _ => {}
+    pub fn encode(&self) -> Vec<u8> {
+        let Self {
+            diagnostics,
+            max_wave,
+            wave32,
+            amd,
+            rdna2,
+            rx9000,
+            nvidia,
+            float_bits,
+            view_heap,
+            view_title,
+            facts,
+            loop_limit,
+            loop_report,
+            shader_opt,
+            plain_ints,
+            classifier_uint,
+            coherent_views,
+            bvh_fences,
+            heap_first_lane,
+            promote_bindings,
+            root_budget_guard,
+            no_live_quads,
+            kills,
+            switches,
+            later,
+            profile_file,
+        } = self;
+        let TranslatorFacts {
+            wine,
+            join_edges,
+            loop_exit,
+            uniform_first_lane,
+            kill_exclusions,
+            promoted_cbv_shift,
+        } = facts;
+        let mut out = 1u32.to_le_bytes().to_vec();
+        out.push(u8::from(*diagnostics));
+        out.extend(max_wave.to_le_bytes());
+        out.extend([wave32, amd, rdna2, rx9000, nvidia].map(|v| u8::from(*v)));
+        for n in [float_bits, view_heap, view_title] {
+            out.extend(n.to_le_bytes())
+        }
+        out.extend([wine, join_edges, loop_exit, uniform_first_lane].map(|v| u8::from(*v)));
+        let mut exclusions = kill_exclusions.to_vec();
+        exclusions.sort_unstable();
+        exclusions.dedup();
+        out.extend((exclusions.len() as u64).to_le_bytes());
+        for id in exclusions {
+            out.extend(id.to_le_bytes())
+        }
+        out.push(u8::from(*promoted_cbv_shift));
+        out.extend(loop_limit.to_le_bytes());
+        out.push(u8::from(*loop_report));
+        out.extend(shader_opt.to_le_bytes());
+        out.extend(
+            [
+                plain_ints,
+                classifier_uint,
+                coherent_views,
+                bvh_fences,
+                heap_first_lane,
+                promote_bindings,
+                root_budget_guard,
+                no_live_quads,
+            ]
+            .map(|v| u8::from(*v)),
+        );
+        out.push(u8::from(kills.is_some()));
+        if let Some(v) = kills {
+            bytes(&mut out, v.as_bytes())
+        }
+        out.extend((switches.len() as u64).to_le_bytes());
+        for (name, value) in switches {
+            bytes(&mut out, name.as_bytes());
+            out.push(u8::from(value.is_some()));
+            if let Some(v) = value {
+                bytes(&mut out, v.as_encoded_bytes())
             }
         }
-        m
-    }
-
-    /// The manifest's text ([`Manifest::parse`] reads it back).
-    pub fn render(&self) -> String {
-        let mut out = String::from(
-            "# The shader cache's translation manifest (larp-shader emit::key). Written by the check tool\n\
-             # (cargo test -p larp-gpu --release --lib shader_manifest::translation_manifest -- --ignored --nocapture),\n\
-             # never by hand: an edit makes the cache key on the sources again.\n",
-        );
-        out.push_str(&format!("sources {}\n", self.sources));
-        out.push_str(&format!("cache_source {}\n", self.cache_source));
-        out.push_str(&format!("corpus {}\n", self.corpus));
-        for p in &self.profiles {
-            out.push_str(&format!(
-                "profile {} signature {} revisions {} outputs {}\n",
-                p.name, p.signature, p.revisions, p.outputs
-            ));
+        out.extend((later.len() as u64).to_le_bytes());
+        for (name, v) in later {
+            bytes(&mut out, name.as_bytes());
+            bytes(&mut out, v.as_encoded_bytes())
+        }
+        out.push(u8::from(profile_file.is_some()));
+        if let Some(hash) = profile_file {
+            out.extend(hash)
         }
         out
     }
+    pub fn text(&self) -> String {
+        format!("settings=1 data={}", hex(&self.encode()))
+    }
 }
-
-/// [`MANIFEST`], read once.
-pub fn manifest() -> &'static Manifest {
-    static READ: OnceLock<Manifest> = OnceLock::new();
-    READ.get_or_init(|| Manifest::parse(MANIFEST))
+pub fn settings_hash(s: &EffectiveSettings) -> [u8; 32] {
+    hash_text(&s.text())
+}
+pub fn signature_of(s: &EffectiveSettings) -> [u8; 16] {
+    settings_hash(s)[..16].try_into().unwrap()
 }
 
 #[cfg(test)]
@@ -170,41 +272,14 @@ mod tests {
     use super::*;
 
     #[test]
-    fn a_manifest_reads_back_what_it_wrote() {
-        let m = Manifest {
-            sources: "aa".into(),
-            cache_source: "bb".into(),
-            corpus: "cc 3".into(),
-            profiles: vec![
-                Profile { name: "one".into(), signature: "s1".into(), revisions: "r1".into(), outputs: "o1".into() },
-                Profile { name: "two".into(), signature: "s2".into(), revisions: "r2".into(), outputs: "o2".into() },
-            ],
-        };
-        assert_eq!(Manifest::parse(&m.render()), m);
-        // A line it does not know verifies nothing more.
-        assert_eq!(Manifest::parse("profile x signature y\nsources z").profiles, vec![]);
-    }
-
-    #[test]
-    fn a_revision_goes_in_only_where_its_path_is_taken() {
-        let none = digest_of(1, &[]);
-        assert_ne!(digest_of(2, &[]), none);
-        assert_ne!(digest_of(1, &[("wave32", 1)]), none);
-        assert_ne!(digest_of(1, &[("wave32", 2)]), digest_of(1, &[("wave32", 1)]));
-        assert_ne!(digest_of(1, &[("wave32", 1)]), digest_of(1, &[("heap_first_lane", 1)]));
-        // Every revision is of a path [`takes`] knows.
-        for (name, _) in REVISIONS {
-            assert_ne!(*name, "", "unnamed revision");
-        }
-        let names: std::collections::HashSet<_> = REVISIONS.iter().map(|(n, _)| n).collect();
-        assert_eq!(names.len(), REVISIONS.len(), "a revision named twice");
-    }
-
-    #[test]
-    fn the_manifest_in_the_tree_parses() {
-        let m = Manifest::parse(MANIFEST);
-        for p in &m.profiles {
-            assert!(!p.signature.is_empty() && !p.revisions.is_empty() && !p.outputs.is_empty(), "{p:?}");
-        }
+    fn forced_wave_and_lean_scopes_never_enter_the_snapshot() {
+        let before = effective_settings();
+        lower::with_forced_wave32(|| {
+            assert!(host_uses_wave32());
+            assert_eq!(effective_settings(), before);
+            assert_eq!(with_promote_cbvs_disabled(effective_settings), before);
+        });
+        assert_eq!(host_uses_wave32(), before.wave32);
+        assert_eq!(effective_settings(), before);
     }
 }

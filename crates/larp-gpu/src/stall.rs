@@ -18,6 +18,9 @@
 
 use std::sync::atomic::{AtomicU32, AtomicU64, Ordering::Relaxed};
 
+#[cfg(feature = "diagnostics")]
+pub mod ticks;
+
 /// What a thread is doing, as noted in its slot.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 #[repr(u32)]
@@ -244,23 +247,10 @@ fn after_s() -> u64 {
     *S.get_or_init(|| std::env::var("LARP_STALL_S").ok().and_then(|v| v.parse().ok()).unwrap_or(20))
 }
 
-/// The milliseconds without a new frame after which the stall is said:
-/// `LARP_STALL_MS` when set (for the sub-second hitches a seconds threshold
-/// cannot see), else `LARP_STALL_S` in seconds. 0: never.
-fn after_ms() -> u64 {
-    static MS: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
-    *MS.get_or_init(|| {
-        std::env::var("LARP_STALL_MS")
-            .ok()
-            .and_then(|v| v.trim().parse().ok())
-            .unwrap_or_else(|| after_s().saturating_mul(1000))
-    })
-}
-
 /// Starts the thread that watches for stalls, once.
 pub(crate) fn start() {
     static ONCE: std::sync::Once = std::sync::Once::new();
-    if after_ms() == 0 {
+    if after_s() == 0 {
         return;
     }
     ONCE.call_once(|| {
@@ -268,6 +258,8 @@ pub(crate) fn start() {
         let _ = std::thread::Builder::new().name("larp-stall".into()).spawn(|| {
             let mut frame = crate::frame::current();
             let mut since = std::time::Instant::now();
+            #[cfg(feature = "diagnostics")]
+            let mut last_tick_report = since;
             // Said at the time, and once more at three times it (what
             // moved between the two tells a slow wait from a stuck one).
             let mut said = 0;
@@ -276,16 +268,21 @@ pub(crate) fn start() {
                 COARSE.store(now_ms(), Relaxed);
                 crate::host::tick();
                 let now = crate::frame::current();
+                #[cfg(feature = "diagnostics")]
+                ticks::report(&mut last_tick_report, now);
                 if now != frame {
                     (frame, since, said) = (now, std::time::Instant::now(), 0);
                     continue;
                 }
-                let ms = since.elapsed().as_millis() as u64;
-                if (said == 0 && ms >= after_ms()) || (said == 1 && ms >= 3 * after_ms()) {
+                let s = since.elapsed().as_secs();
+                if (said == 0 && s >= after_s()) || (said == 1 && s >= 3 * after_s()) {
                     said += 1;
-                    say(&format!("no frame begun for {ms} ms (frame {frame})"));
-                    if said == 2 {
-                        stacks("still no frame");
+                    say(&format!("no frame begun for {s} s (frame {frame})"));
+                    if said == 1 {
+                        // Dump stacks at the first stall report (20 s default) so we
+                        // capture deadlocks before the title's 30 s watchdog kills the
+                        // process (#122).
+                        stacks("no frame begun");
                     }
                 }
             }

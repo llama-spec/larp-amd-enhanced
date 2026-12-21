@@ -21,8 +21,14 @@ larp-formats = { path = "crates/larp-formats" }
 larp-pipeline = { path = "crates/larp-pipeline" }
 larp-game = { path = "crates/larp-game" }
 larp-tracy = { path = "crates/larp-tracy" }
+larp-ultrawide = { path = "crates/larp-ultrawide" }
+larp-deflate = { path = "crates/larp-deflate" }
+larp-opus = { path = "crates/larp-opus" }
+larp-cheats = { path = "crates/larp-cheats" }
 
 # External crates
+# BCPack, AVX2 with scalar fallback (MIT OR Apache-2.0). Verify cache parity before updating.
+fast-bcpack = "=0.2.0"
 anyhow = "1.0.104"
 thiserror = "2.0.21"
 clap = { version = "4.6.9", features = ["derive"] }
@@ -41,6 +47,9 @@ zlib-rs = { version = "0.6.8", default-features = false, features = ["std"] }
 walkdir = "2.5.1"
 # Opus decoding for the console's audio decoder (BSD-3-Clause, pure Rust).
 opus-pure = "0.2.4"
+# The `larp` binary's global allocator (MIT; Microsoft's mimalloc, built
+# from C++ source with the host compiler, no malloc override).
+mimalloc = { version = "0.1.52", default-features = false }
 
 [workspace.lints.rust]
 unsafe_op_in_unsafe_fn = "deny"
@@ -65,9 +74,9 @@ opt-level = 2
 
 [profile.release]
 debug = "line-tables-only"
-# Across crates: every title call enters `larp-hle` and crosses into
-# `larp-gpu`, and without this nothing is inlined over that line.
-lto = "thin"
+# Whole-program Fat LTO across crates (`larp-hle` <-> `larp-gpu` hot path).
+lto = "fat"
+codegen-units = 1
 
 # The development build: release code generation plus the `diagnostics`
 # feature (`cargo build --profile diag -p larp --features diagnostics`),
@@ -80,3 +89,15 @@ inherits = "release"
 # folder beside release and diag.
 [profile.tracy]
 inherits = "release"
+
+# Maximum cross-crate optimization (ThinLTO + single codegen unit — avoids 20+ GB LLVM fat-LTO OOM on 32 GB hosts).
+[profile.dist]
+inherits = "release"
+lto = "thin"
+codegen-units = 1
+
+# Zen 5 canonical ThinLTO release profile for Ryzen 9000 (9950X3D).
+[profile.release-znver5]
+inherits = "release"
+lto = "thin"
+codegen-units = 1

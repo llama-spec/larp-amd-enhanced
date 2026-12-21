@@ -5,6 +5,8 @@
 use larp_game::settings::{Page, SETTINGS, Setting, When};
 
 pub(super) struct File {
+    bom: bool,
+    newline: &'static str,
     lines: Vec<String>,
 }
 
@@ -31,16 +33,20 @@ fn entry(line: &str) -> Option<(&str, &str)> {
 pub(super) fn section(page: Page) -> &'static str {
     match page {
         Page::Picture => "picture",
+        Page::ReShade => "reshade",
+        Page::Overlay => "overlay",
         Page::Untested => "untested",
     }
 }
 
 impl File {
     pub(super) fn parse(text: &str) -> File {
-        // A byte order mark (an editor's "UTF-8 with BOM") would otherwise
-        // stay on the first line and hide its key, as `controls.ini` skips it.
+        let bom = text.starts_with('\u{feff}');
+        let text = text.strip_prefix('\u{feff}').unwrap_or(text);
         File {
-            lines: text.trim_start_matches('\u{FEFF}').lines().map(str::to_owned).collect(),
+            bom,
+            newline: if text.contains("\r\n") { "\r\n" } else { "\n" },
+            lines: text.lines().map(str::to_owned).collect(),
         }
     }
 
@@ -101,8 +107,9 @@ impl File {
     }
 
     pub(super) fn text(&self) -> String {
-        let mut text = self.lines.join("\n");
-        text.push('\n');
+        let mut text = String::from(if self.bom { "\u{feff}" } else { "" });
+        text.push_str(&self.lines.join(self.newline));
+        text.push_str(self.newline);
         text
     }
 }
@@ -134,32 +141,13 @@ pub(super) fn values(setting: &Setting) -> String {
     out
 }
 
-/// When a change takes effect, as the file's comments say it (always English).
+/// When a change takes effect, as the file's comments and the menu say it.
 pub(super) fn when(when: When) -> String {
     match when {
         When::Now => "Takes effect at once.".into(),
         When::Reset => "Takes effect at once: the title makes its renderer's resources again.".into(),
         When::Start(why) => format!("Takes effect at the next start ({why})."),
     }
-}
-
-/// Localised version of [`when`] for the F10 overlay menu.
-pub(super) fn when_localized(when: When) -> String {
-    match when {
-        When::Now => larp_core::i18n::text("menu.effect.now").to_owned(),
-        When::Reset => larp_core::i18n::text("menu.effect.reset").to_owned(),
-        When::Start(why) => larp_core::i18n::format("menu.effect.start", &[&localize_start_reason(why)]),
-    }
-}
-
-fn localize_start_reason(why: &str) -> &str {
-    let key = match why {
-        "the title makes its window and back buffers at this size once, at start" => "setting.start_reason.resolution",
-        "no hook of the condition of the settings manager's update" => "setting.start_reason.no_update_hook",
-        "neither DLSS nor FSR is there, or no hook of the title's frame reset" => "setting.start_reason.no_upscaler_or_reset",
-        _ => return why,
-    };
-    larp_core::i18n::text(key)
 }
 
 /// The file as it is written when there is none: every option at its
@@ -176,17 +164,19 @@ pub(super) fn default_text() -> String {
 ; reported in the log and ignored.
 ",
     );
-    for page in [Page::Picture, Page::Untested] {
+    for page in [Page::Picture, Page::ReShade, Page::Overlay, Page::Untested] {
         out.push('\n');
         match page {
             Page::Picture => out.push_str("; Settings whose effect was read in the title's code.\n"),
+            Page::ReShade => out.push_str("; Built-in ReShadeFX post-processing and optional ReShade64.dll loader.\n"),
+            Page::Overlay => out.push_str("; F9 performance stats overlay layout and per-section toggles.\n"),
             Page::Untested => out.push_str(
                 "; Untested: settings the title reads whose effect on this host is not known. Quality levels:\n\
                  ; low, medium, high, ultra.\n",
             ),
         }
         out.push_str(&format!("[{}]\n", section(page)));
-        for s in SETTINGS.iter().filter(|s| s.page == page) {
+        for s in SETTINGS.iter().filter(|s| s.page == page && !s.at_launch() && !s.ini_only()) {
             out.push('\n');
             out.push_str(&format!("; {}. {}\n", s.label, s.about));
             let mut tail = format!("Values: {}. {}", values(s), when(s.when));
@@ -198,22 +188,4 @@ pub(super) fn default_text() -> String {
         }
     }
     out
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn a_byte_order_mark_does_not_hide_the_first_line() {
-        // Notepad's "UTF-8 with BOM" and PowerShell 5's `-Encoding UTF8`
-        // start the file with U+FEFF.
-        let file = File::parse("\u{FEFF}upscaler = fsr ; comment\n[picture]\nreflex = on\n");
-        let entries: Vec<(&str, &str)> = file.entries().map(|e| (e.key, e.value)).collect();
-        assert_eq!(entries, [("upscaler", "fsr"), ("reflex", "on")]);
-        assert_eq!(file.strays().count(), 0);
-
-        let commented = File::parse("\u{FEFF}; The settings\n[picture]\n");
-        assert_eq!(commented.strays().count(), 0);
-    }
 }

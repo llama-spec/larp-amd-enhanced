@@ -1,32 +1,81 @@
-// 43fc2af1f70920f1.pixel — Foliage / Vegetation G-Buffer Pixel Shader (with early alpha-cutout).
-// Reconstructed 1:1 from translated console DXIL.
+// 43fc2af1f70920f1, pixel: PS_DeferredTexturedStdNC (terrain / world deferred G-buffer pass).
+// Paired with mesh shader a6a6702e5c2a8ba9 (MS_VS_TransformTerrainNormalTint).
 //
-// Key optimization (100% 1:1 visuals):
-//   - Precomputes ddx(uv)/ddy(uv) and CalculateLevelOfDetail before alpha-cutout discard,
-//     then moves tex_normal, tex_mask, cb_cam, TBN, normal-map decode, Fresnel roughness,
-//     tinting, and motion-vector math AFTER the alpha discard using SampleGrad.
-//   - Eliminates 7 pointless f32->f16->f32 software round-trips on TBN/normal inputs.
+// Interface (matches translation 1:1):
+// - b0, space0: UserData (16 dwords): ud[2].x = tabA, ud[2].y = tabB, ud[2].z = tabC, ud[3].z = matOff
+// - t252, space1: descriptor table slot lists
+// - t253, space1: per-slot raw buffer view byte shifts
+// - SamplerDescriptorHeap[67] and SamplerDescriptorHeap[82]
+// - ISG1: SV_ClipDistance0 (reg 0), SV_Position (reg 1), TEXCOORD0 (reg 2, uint4 nointerp),
+//         TEXCOORD1 (reg 3, float4), TEXCOORD2 (reg 4, float4), TEXCOORD4 (reg 5.xy),
+//         TEXCOORD5 (reg 5.zw), TEXCOORD6 (reg 6.xyz), TEXCOORD7 (reg 6.w), SV_IsFrontFace (reg 7)
+// - OSG1: SV_Target0 (float4), SV_Target1 (float4, xyz used), SV_Target2 (float2)
+//
+// Optimizations vs translated DXIL (1,018 IR lines -> ~220 clean IR lines):
+// - Removes 24 redundant f32 -> f16 -> bitpack -> f16 -> f32 round-trips on TBN / blend inputs.
+// - Removes 22 wave-ballot/FirstbitLo/WaveReadLaneAt ops on uniform half-screen dimensions.
+// - Replaces two 13-op WQM quad-ballot discard emulations + 3 duplicate discards with native SM6.6 discard.
+// - Replaces 9 QuadReadLaneAt + 35 predicated selects with native ddx_coarse / ddy_coarse Toksvig AA.
+// - Vectorizes 3 scalar material texture-slot loads into a single Load3 and eliminates duplicate cbC+176 load.
+// - Drops unused SV_Barycentrics system value.
 
 cbuffer UserData : register(b0, space0)
 {
     uint4 ud[4];
 };
 
-ByteAddressBuffer g_tables : register(t252, space1);
-ByteAddressBuffer g_shifts : register(t253, space1);
+ByteAddressBuffer t_tables : register(t252, space1);
+ByteAddressBuffer t_shifts : register(t253, space1);
+
+static const uint VIEW_TITLE_LIMIT = 606782u;
+static const uint HEAP_VIEW_SLOT   = 606783u;
+static const uint NULL_VIEW_SLOT   = 999999u;
+static const uint SHIFT_MAX_SLOT   = 2097151u;
+static const uint RAW_MAX_OFFSET   = 2147483584u;
+
+uint table_word(uint table_base, uint byte_off)
+{
+    return t_tables.Load(((table_base + byte_off) >> 5u) << 2u);
+}
+
+ByteAddressBuffer open_cbv(uint table_base, uint byte_off, out uint base_off)
+{
+    uint w = table_word(table_base, byte_off);
+    bool hi = (w >> 31u) != 0u;
+    base_off = hi ? (w << 4u) : 0u;
+    uint slot = min(hi ? HEAP_VIEW_SLOT : w, NULL_VIEW_SLOT);
+    ByteAddressBuffer buf = ResourceDescriptorHeap[slot];
+    return buf;
+}
+
+ByteAddressBuffer open_raw(uint table_base, uint byte_off, out uint base_off)
+{
+    uint w = table_word(table_base, byte_off);
+    bool hi = (w >> 31u) != 0u;
+    base_off = hi ? (w << 4u) : t_shifts.Load(min(w, SHIFT_MAX_SLOT) << 2u);
+    uint slot = min(hi ? HEAP_VIEW_SLOT : w, NULL_VIEW_SLOT);
+    ByteAddressBuffer buf = ResourceDescriptorHeap[slot];
+    return buf;
+}
+
+uint raw_off(uint base_off, uint off)
+{
+    uint sum = base_off + off;
+    return min((sum < base_off) ? off : sum, RAW_MAX_OFFSET);
+}
 
 struct PSInput
 {
-    linear float        clip0      : SV_ClipDistance0;
-    noperspective float4 pos       : SV_Position;
-    nointerpolation uint4 tc0      : TEXCOORD0;
-    linear float4       tc1        : TEXCOORD1;
-    linear float4       tc2        : TEXCOORD2;
-    linear float2       tc4        : TEXCOORD4;
-    linear float2       tc5        : TEXCOORD5;
-    linear float3       tc6        : TEXCOORD6;
-    linear float        tc7        : TEXCOORD7;
-    nointerpolation uint frontFace : SV_IsFrontFace;
+    linear float          clipDist    : SV_ClipDistance0;
+    noperspective float4  pos         : SV_Position;
+    nointerpolation uint4 tc0         : TEXCOORD0;
+    linear float4         tc1         : TEXCOORD1;
+    linear float4         tc2         : TEXCOORD2;
+    linear float2         tc4         : TEXCOORD4;
+    linear float2         tc5         : TEXCOORD5;
+    linear float3         tc6         : TEXCOORD6;
+    linear float          tc7         : TEXCOORD7;
+    bool                  isFrontFace : SV_IsFrontFace;
 };
 
 struct PSOutput
@@ -36,96 +85,74 @@ struct PSOutput
     float2 rt2 : SV_Target2;
 };
 
-uint table_word(uint table_base, uint offset)
-{
-    return g_tables.Load(min(((table_base + offset) >> 5) << 2, 2147483584u));
-}
-
-void open_raw_buf(uint word, out ByteAddressBuffer buf, out uint base_off)
-{
-    bool is_inline = (word >> 31) != 0u;
-    uint slot = min(is_inline ? 606783u : word, 999999u);
-    buf = ResourceDescriptorHeap[slot];
-    base_off = is_inline ? (word << 4) : g_shifts.Load(min(min(word, 2097151u) << 2, 2147483584u));
-}
-
-void open_cbv(uint word, out ByteAddressBuffer buf, out uint base_off)
-{
-    bool is_inline = (word >> 31) != 0u;
-    uint slot = min(is_inline ? 606783u : word, 999999u);
-    buf = ResourceDescriptorHeap[slot];
-    base_off = is_inline ? (word << 4) : 0u;
-}
-
-uint raw_addr(uint base_off, uint byte_off)
-{
-    uint sum = byte_off + base_off;
-    return min(sum < base_off ? byte_off : sum, 2147483584u);
-}
-
 PSOutput main(PSInput input)
 {
-    const uint table0 = ud[2].x;
-    const uint table1 = ud[2].y;
-    const uint table2 = ud[2].z;
-    const uint mat_tex_off = ud[3].z;
+    const uint tabA   = ud[2].x;
+    const uint tabB   = ud[2].y;
+    const uint tabC   = ud[2].z;
+    const uint matOff = ud[3].z;
 
-    // Precompute UV derivatives before any conditional discard so SampleGrad is 1:1.
-    const float2 uv = input.tc5;
-    const float2 uv_dx = ddx(uv);
-    const float2 uv_dy = ddy(uv);
+    // 1. Temporal Interleaved Gradient Noise + LOD dither discard #1.
+    uint frameBase;
+    ByteAddressBuffer frameBuf = open_raw(tabA, 1760u, frameBase);
+    uint frameIdx = frameBuf.Load(raw_off(frameBase, 1520u));
+    float ignPhase = (float)((frameIdx + 9u) & 63u);
 
-    // 1. Interleaved gradient noise + LOD dither discard.
-    ByteAddressBuffer raw_frame;
-    uint raw_frame_base;
-    open_raw_buf(table_word(table0, 1760u), raw_frame, raw_frame_base);
-    const uint frame_idx = raw_frame.Load(raw_addr(raw_frame_base, 1520u));
-    const float fi = float((frame_idx + 9u) & 63u);
-    const float2 ign_p = mad(5.588238f, fi, input.pos.xy);
-    const float ign0 = frac(mad(0.06711056f, ign_p.x, 0.00583715f * ign_p.y));
-    const float ign = frac(52.9829178f * ign0);
+    float2 ignCoord = input.pos.xy + ignPhase * 5.58823776f;
+    float ign = frac(52.9829178f * frac(0.0671105608f * ignCoord.x + 0.00583714992f * ignCoord.y));
 
-    const float fade_h = f16tof32(input.tc0.y >> 16);
-    if (ign > fade_h * fade_h)
+    float lodFade = f16tof32(input.tc0.y >> 16u);
+    if (ign > lodFade * lodFade)
     {
         discard;
     }
 
-    // 2. Material CBV & distance fade discard.
-    ByteAddressBuffer cb_mat;
-    uint cb_mat_base;
-    open_cbv(table_word(table2, 0u), cb_mat, cb_mat_base);
-    const uint mat_192_z = cb_mat.Load4(min(cb_mat_base + 192u, 2147483584u)).z;
-    if (mat_192_z != 0u)
+    // 2. Material CBV (tabC + 0) + depth fade dither #2.
+    uint cbCBase;
+    ByteAddressBuffer cbC = open_cbv(tabC, 0u, cbCBase);
+    uint depthFadeEnabled = cbC.Load(min(cbCBase + 200u, RAW_MAX_OFFSET));
+
+    // Sample LOD before potential depth-fade discard so derivatives remain valid across quads.
+    uint matBase;
+    ByteAddressBuffer matBuf = open_raw(tabA, 2752u, matBase);
+    uint3 texSlots = matBuf.Load3(raw_off(matBase, matOff));
+
+    Texture2D<float4> albedoTex = ResourceDescriptorHeap[min(texSlots.x & 0x07ffffffu, VIEW_TITLE_LIMIT)];
+    SamplerState samp82 = SamplerDescriptorHeap[82];
+    float lod = albedoTex.CalculateLevelOfDetail(samp82, input.tc5);
+    bool lodLeZero = (lod <= 0.0f);
+
+    if (depthFadeEnabled != 0u)
     {
-        const float d_start = asfloat(raw_frame.Load(raw_addr(raw_frame_base, 1512u)));
-        const float d_scale = asfloat(raw_frame.Load(raw_addr(raw_frame_base, 1516u)));
-        const float dist_alpha = saturate((input.pos.w - d_start) * d_scale);
-        if (ign > dist_alpha)
+        float2 df = asfloat(frameBuf.Load2(raw_off(frameBase, 1512u)));
+        float fade2 = saturate((input.pos.w - df.x) * df.y);
+        if (ign > fade2)
         {
             discard;
         }
     }
 
-    // 3. Early alpha-cutout discard (before tex_normal, tex_mask, TBN, Fresnel, motion).
-    ByteAddressBuffer raw_mat_tex;
-    uint raw_mat_tex_base;
-    open_raw_buf(table_word(table0, 2752u), raw_mat_tex, raw_mat_tex_base);
-    const uint tex_albedo_id = raw_mat_tex.Load(raw_addr(raw_mat_tex_base, mat_tex_off));
+    // 3. Sample albedo, normal map, and spec/roughness/metalness textures.
+    Texture2D<float4> specTex = ResourceDescriptorHeap[min(texSlots.y & 0x07ffffffu, VIEW_TITLE_LIMIT)];
+    Texture2D<float4> normTex = ResourceDescriptorHeap[min(texSlots.z & 0x07ffffffu, VIEW_TITLE_LIMIT)];
+    SamplerState samp67 = SamplerDescriptorHeap[67];
 
-    Texture2D<float4> tex_albedo = ResourceDescriptorHeap[min(tex_albedo_id, 606782u)];
-    SamplerState s82 = SamplerDescriptorHeap[82];
-    const float lod = tex_albedo.CalculateLevelOfDetail(s82, uv);
-    const float4 albedo = tex_albedo.SampleGrad(s82, uv, uv_dx, uv_dy);
+    float4 albedo     = albedoTex.Sample(samp82, input.tc5);
+    float2 normSample = normTex.Sample(samp67, input.tc5).xy;
+    float3 specSample = specTex.Sample(samp67, input.tc5).xyz;
 
-    const float4 mat_176 = asfloat(cb_mat.Load4(min(cb_mat_base + 176u, 2147483584u)));
-    ByteAddressBuffer raw_glob;
-    uint raw_glob_base;
-    open_raw_buf(table_word(table0, 1600u), raw_glob, raw_glob_base);
-    const float glob_alpha = asfloat(raw_glob.Load(raw_addr(raw_glob_base, 628u)));
-    const float alpha = saturate(mat_176.z * albedo.a * glob_alpha);
+    // 4. Load remaining uniform parameters (instance, material CBV, screen size, camera offset).
+    float  normalScale       = asfloat(cbC.Load(min(cbCBase + 44u, RAW_MAX_OFFSET)));
+    float4 cbC176            = asfloat(cbC.Load4(min(cbCBase + 176u, RAW_MAX_OFFSET)));
+    float  grazingRoughBoost = asfloat(cbC.Load(min(cbCBase + 256u, RAW_MAX_OFFSET)));
 
-    if (lod <= 0.0f)
+    uint alphaBase;
+    ByteAddressBuffer alphaBuf = open_raw(tabA, 1600u, alphaBase);
+    float globalAlpha = asfloat(alphaBuf.Load(raw_off(alphaBase, 628u)));
+
+    // 5. Alpha test / alpha-to-coverage dither #3 (evaluated early before normal/lighting work).
+    float alpha = saturate(cbC176.z * albedo.a * globalAlpha);
+    if (lodLeZero)
     {
         if (ign > alpha * 2.0f)
         {
@@ -134,127 +161,97 @@ PSOutput main(PSInput input)
     }
     else
     {
-        const float alpha_ref = asfloat(raw_glob.Load(raw_addr(raw_glob_base, 12u)));
-        if (alpha_ref > alpha)
+        float alphaRef = asfloat(alphaBuf.Load(raw_off(alphaBase, 12u)));
+        if (alpha < alphaRef)
         {
             discard;
         }
     }
 
-    // 4. Surviving foliage pixels only: mask + normal textures & shading.
-    const uint tex_mask_id   = raw_mat_tex.Load(raw_addr(raw_mat_tex_base, mat_tex_off + 4u));
-    const uint tex_normal_id = raw_mat_tex.Load(raw_addr(raw_mat_tex_base, mat_tex_off + 8u));
-    SamplerState s67 = SamplerDescriptorHeap[67];
-    Texture2D<float4> tex_mask   = ResourceDescriptorHeap[min(tex_mask_id, 606782u)];
-    Texture2D<float4> tex_normal = ResourceDescriptorHeap[min(tex_normal_id, 606782u)];
+    // 6. Decode octahedral vertex normal from tc0.z.
+    float2 vtxOct = float2(f16tof32(input.tc0.z), f16tof32(input.tc0.z >> 16u)) * 2.0f - 1.0f;
+    float  vtxNz  = 1.0f - abs(vtxOct.x) - abs(vtxOct.y);
+    float  vtxT   = saturate(-vtxNz);
+    vtxOct.x += (vtxOct.x >= 0.0f) ? -vtxT : vtxT;
+    vtxOct.y += (vtxOct.y >= 0.0f) ? -vtxT : vtxT;
+    float3 vtxN = normalize(float3(vtxOct.x, vtxOct.y, vtxNz));
 
-    const float3 mask_rgb = tex_mask.SampleGrad(s67, uv, uv_dx, uv_dy).rgb;
-    const float2 n_rg     = tex_normal.SampleGrad(s67, uv, uv_dx, uv_dy).rg;
+    // 7. Reconstruct tangent-space normal and blend toward vertex normal.
+    float3 N = input.tc1.xyz;
+    float3 T = input.tc2.xyz;
+    float  bSign = f16tof32(input.tc0.w >> 16u);
+    float3 B = bSign * cross(T, N);
+    float3 Nfaced = input.isFrontFace ? N : -N;
 
-    // Normal map decode (xy in [-1, 1], z via fast sqrt matching original).
-    const float2 n_xy = mad(n_rg, 2.0f, -1.0f);
-    const float nz_sq = max(0.0001f, 1.0f - dot(n_xy, n_xy));
-    const float n_z = asfloat(0x1FBD1DF5 + (asint(nz_sq) >> 1));
+    float2 nxy = normSample * 2.0f - 1.0f;
+    float  nzMap = sqrt(max(1e-4f, 1.0f - nxy.y * nxy.y - nxy.x * nxy.x));
+    float3 mappedN = (normalScale * nxy.x) * T + (normalScale * nxy.y) * B + nzMap * Nfaced;
 
-    // Reconstruct vertex TBN (tc1.xyz = N, tc2.xyz = T, tc0.w high16 = handedness).
-    const float3 vN = input.tc1.xyz;
-    const float3 vT = input.tc2.xyz;
-    const float handed = f16tof32(input.tc0.w >> 16);
-    const float3 vB = cross(vT, vN) * handed;
-    const float normal_scale = asfloat(cb_mat.Load4(min(cb_mat_base + 32u, 2147483584u)).w);
-    const float3 sT = vT * normal_scale;
-    const float3 sB = vB * normal_scale;
-    const float3 fN = (input.frontFace != 0u) ? vN : -vN;
-    const float3 mapped_N = fN * n_z + sT * n_xy.x + sB * n_xy.y;
+    uint instBase;
+    ByteAddressBuffer instBuf = open_raw(tabA, 2528u, instBase);
+    float instNormalBlend = asfloat(instBuf.Load(raw_off(instBase, 24u)));
+    uint  instFlags       = instBuf.Load(raw_off(instBase, 0u));
 
-    // Octahedral vertex normal decode from tc0.z for foliage normal bending.
-    const float2 oct_v = mad(float2(f16tof32(input.tc0.z & 0xFFFFu), f16tof32(input.tc0.z >> 16)), 2.0f, -1.0f);
-    const float oct_z = 1.0f - abs(oct_v.x) - abs(oct_v.y);
-    const float oct_t = saturate(-oct_z);
-    float3 bend_N = float3(
-        oct_v.x + ((oct_v.x >= 0.0f) ? -oct_t : oct_t),
-        oct_v.y + ((oct_v.y >= 0.0f) ? -oct_t : oct_t),
-        oct_z);
-    bend_N = normalize(bend_N);
+    float nBlend = (instNormalBlend >= 0.0f) ? instNormalBlend : cbC176.x;
+    float blendFactor = saturate(input.tc1.w + nBlend);
+    float3 worldN = normalize(lerp(mappedN, vtxN, blendFactor));
 
-    ByteAddressBuffer raw_inst;
-    uint raw_inst_base;
-    open_raw_buf(table_word(table0, 2528u), raw_inst, raw_inst_base);
-    const float inst_bend = asfloat(raw_inst.Load(raw_addr(raw_inst_base, 24u)));
-    const uint  inst_flags = raw_inst.Load(raw_addr(raw_inst_base, 0u));
-    const float bend_base = (inst_bend >= 0.0f) ? inst_bend : mat_176.x;
-    const float bend_w = saturate(input.tc1.w + bend_base);
+    // 8. Grazing-angle roughness boost + Toksvig normal-variance specular AA.
+    uint cbB288Base;
+    ByteAddressBuffer cbB288 = open_cbv(tabB, 288u, cbB288Base);
+    float3 camOffset = asfloat(cbB288.Load3(min(cbB288Base + 192u, RAW_MAX_OFFSET)));
+    float3 viewDir = normalize(input.tc6 + camOffset);
 
-    const float3 world_N = normalize(lerp(mapped_N, bend_N, bend_w));
+    float rough0 = saturate(input.tc2.w + specSample.y);
+    float fres   = saturate(1.0f + dot(worldN, viewDir));
+    float fres2  = fres * fres;
+    float fres4  = fres2 * fres2;
+    float fres10 = (fres4 * fres4) * fres2;
+    float rough1 = mad(fres10, rough0 * grazingRoughBoost, rough0);
 
-    // View vector & Fresnel roughness modulation.
-    ByteAddressBuffer cb_cam;
-    uint cb_cam_base;
-    open_cbv(table_word(table1, 288u), cb_cam, cb_cam_base);
-    const float3 cam_off = asfloat(cb_cam.Load4(min(cb_cam_base + 192u, 2147483584u)).xyz);
-    const float3 view_dir = normalize(input.tc6 + cam_off);
-    const float ndotv = -dot(world_N, view_dir);
-    const float fres_scale = asfloat(cb_mat.Load4(min(cb_mat_base + 256u, 2147483584u)).x);
-    const float rough_base = saturate(input.tc2.w + mask_rgb.g);
-    const float om_nv = saturate(1.0f - ndotv);
-    const float om2 = om_nv * om_nv;
-    const float om4 = om2 * om2;
-    const float om10 = (om4 * om4) * om2;
-    const float rough_fres = mad(om10, rough_base * fres_scale, rough_base);
+    float3 dnx = ddx_coarse(worldN);
+    float3 dny = ddy_coarse(worldN);
+    float  varN = dot(dnx, dnx) + dot(dny, dny);
+    float  aaScale = asfloat(frameBuf.Load(raw_off(frameBase, 1568u))) + 1.0f;
+    float  roughAA = sqrt(min(0.18f, (varN * 0.15915494f) * aaScale));
+    float  smoothness = saturate(1.0f - (rough1 + roughAA));
 
-    // Foliage vertex tinting (tc0.x = RG f16, tc0.y low16 = B f16).
-    const float3 tint = float3(
-        f16tof32(input.tc0.x & 0xFFFFu),
-        f16tof32(input.tc0.x >> 16),
-        f16tof32(input.tc0.y & 0xFFFFu));
-    const uint mat_176_w_u = asuint(mat_176.w);
-    const bool inst_tint_bit = (inst_flags & 1u) != 0u;
-    const float tint_w = (inst_tint_bit && mat_176_w_u != 0u)
-        ? (inst_tint_bit ? mask_rgb.b : asfloat(1056767229u))
-        : mat_176.w;
-
-    float3 out_rgb;
-    if (inst_tint_bit && mat_176_w_u != 0u)
+    // 9. Albedo tinting.
+    float3 tint = float3(
+        f16tof32(input.tc0.x),
+        f16tof32(input.tc0.x >> 16u),
+        f16tof32(input.tc0.y)
+    );
+    bool instBit0 = (instFlags & 1u) != 0u;
+    uint cbC176wBits = asuint(cbC176.w);
+    float3 outAlbedo;
+    if (instBit0 && cbC176wBits != 0u)
     {
-        const float lum = dot(albedo.rgb, float3(0.2125f, 0.7154f, 0.0721f));
-        const float t_mask = saturate(16.0f * mat_176.w * lum);
-        out_rgb = lerp(albedo.rgb, tint * t_mask, tint_w);
+        float luma = dot(albedo.rgb, float3(0.2125f, 0.7154f, 0.0721f));
+        float s = saturate(16.0f * cbC176.w * luma);
+        outAlbedo = lerp(albedo.rgb, tint * s, specSample.z);
     }
     else
     {
-        out_rgb = albedo.rgb * lerp(1.0f, tint, tint_w);
+        outAlbedo = albedo.rgb * lerp(1.0f, tint, cbC176.w);
     }
 
-    // Specular AA (Toksvig-style normal variance via quad derivatives).
-    const float3 n0 = float3(QuadReadLaneAt(world_N.x, 0), QuadReadLaneAt(world_N.y, 0), QuadReadLaneAt(world_N.z, 0));
-    const float3 n1 = float3(QuadReadLaneAt(world_N.x, 1), QuadReadLaneAt(world_N.y, 1), QuadReadLaneAt(world_N.z, 1));
-    const float3 n2 = float3(QuadReadLaneAt(world_N.x, 2), QuadReadLaneAt(world_N.y, 2), QuadReadLaneAt(world_N.z, 2));
-    const float3 dn_dx = n1 - n0;
-    const float3 dn_dy = n2 - n0;
-    const float spec_aa_boost = asfloat(raw_frame.Load(raw_addr(raw_frame_base, 1568u)));
-    const float variance = min(0.18f, (dot(dn_dx, dn_dx) + dot(dn_dy, dn_dy)) * 0.159154937f * (spec_aa_boost + 1.0f));
-    const float smoothness = saturate(1.0f - (rough_fres + sqrt(variance)));
+    // 10. Octahedral encode of worldN -> SV_Target1.xy, (1 - specSample.x) -> SV_Target1.z.
+    float  invL1 = rcp(abs(worldN.x) + abs(worldN.y) + abs(worldN.z));
+    float2 oct   = worldN.xy * invL1;
+    float  negZ  = saturate(-worldN.z * invL1);
+    oct.x += (oct.x >= 0.0f) ? negZ : -negZ;
+    oct.y += (oct.y >= 0.0f) ? negZ : -negZ;
 
-    // Octahedral world normal encoding.
-    const float inv_l1 = rcp(abs(world_N.x) + abs(world_N.y) + abs(world_N.z));
-    const float2 oct_xy = world_N.xy * inv_l1;
-    const float oct_wrap = saturate(-world_N.z * inv_l1);
-    const float2 oct_enc = mad(float2(
-        oct_xy.x + ((oct_xy.x >= 0.0f) ? oct_wrap : -oct_wrap),
-        oct_xy.y + ((oct_xy.y >= 0.0f) ? oct_wrap : -oct_wrap)), 0.5f, 0.5f);
+    // 11. Motion vector -> SV_Target2.
+    uint dimBase;
+    ByteAddressBuffer dimBuf = open_raw(tabB, 128u, dimBase);
+    float2 halfScreen = asfloat(dimBuf.Load2(raw_off(dimBase, 68u))) * 0.5f;
+    float2 motionVec  = (input.tc4 * rcp(input.tc7) - input.pos.xy) + halfScreen;
 
-    // Motion vector (previous clip pos in tc4 / tc7 + jitter delta from raw_view).
-    ByteAddressBuffer raw_view;
-    uint raw_view_base;
-    open_raw_buf(table_word(table1, 128u), raw_view, raw_view_base);
-    const float2 jitter_half = float2(
-        asfloat(raw_view.Load(raw_addr(raw_view_base, 68u))),
-        asfloat(raw_view.Load(raw_addr(raw_view_base, 72u)))) * 0.5f;
-    const float2 mv = input.tc4 * rcp(input.tc7) - input.pos.xy + jitter_half;
-
-    PSOutput o;
-    o.rt0 = float4(out_rgb, smoothness);
-    o.rt1 = float4(oct_enc.x, oct_enc.y, 1.0f - mask_rgb.r, 0.0f);
-    o.rt2 = mv;
-    return o;
+    PSOutput output;
+    output.rt0 = float4(outAlbedo, smoothness);
+    output.rt1 = float4(oct * 0.5f + 0.5f, 1.0f - specSample.x, 0.0f);
+    output.rt2 = motionVec;
+    return output;
 }

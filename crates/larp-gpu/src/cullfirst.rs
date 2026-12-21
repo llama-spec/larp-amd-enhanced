@@ -1,6 +1,6 @@
 //! The title's culling on the card never runs without its pipelines
-//! (`LARP_CULL_FIRST`, on; `=0` as before). Ported from DropItLikeItsHot's
-//! `DILIH_CULL_FIRST` (`cullwatch`, GPL-3.0-or-later).
+//! (`LARP_CULL_FIRST`, on; `=0` or `=off` disables it). Ported from DILIH's
+//! `DILIH_CULL_FIRST` (`cullwatch`).
 //!
 //! Each frame the title builds a depth pyramid (`CS_InitDepthPyramid3x3`,
 //! `CS_DepthPyramid2`/`4`, `PS_DownsampleMinDepth`), resets its counts
@@ -18,7 +18,7 @@
 use std::sync::OnceLock;
 
 /// The program name a shader container carries (`group:Name_hash`, ending
-/// in `_Wrapped` in the container).
+/// in `_Wrapped` in the container), as DILIH reads it.
 pub(crate) fn program_name(container: &[u8]) -> Option<&str> {
     const END: &[u8] = b"_Wrapped";
     let at = container.windows(END.len()).position(|w| w == END)?;
@@ -39,7 +39,7 @@ fn bare(name: &str) -> &str {
 }
 
 /// Whether the program named `name` builds the depth pyramid, resets the
-/// culling's counts or culls.
+/// culling's counts or culls (DILIH's `Role::chain`).
 pub(crate) fn in_chain(name: &str) -> bool {
     let n = bare(name);
     let has = |s: &str| n.contains(s);
@@ -57,17 +57,16 @@ pub(crate) fn in_chain(name: &str) -> bool {
 }
 
 /// Whether a `stage` shader with `container` is part of the culling chain
-/// (compute and pixel programs only).
+/// (compute and pixel programs only, as DILIH).
 pub(crate) fn of_container(stage: &str, container: &[u8]) -> bool {
     matches!(stage, "compute" | "pixel") && program_name(container).is_some_and(in_chain)
 }
 
-/// `LARP_CULL_FIRST` (on; `=0` off).
+/// `LARP_CULL_FIRST` (on by default).
 pub(crate) fn on() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| {
-        let on = std::env::var_os("LARP_CULL_FIRST")
-            .is_none_or(|v| v != "0" && !v.eq_ignore_ascii_case("off"));
+        let on = crate::enabled_by_default("LARP_CULL_FIRST");
         tracing::info!(on, "culling: the title's culling chain waits for its pipelines and is never skipped (LARP_CULL_FIRST)");
         on
     })

@@ -7,153 +7,87 @@ use std::sync::OnceLock;
 #[inline]
 pub(crate) fn env_bool(cell: &OnceLock<bool>, var: &str, label: &str) -> bool {
     *cell.get_or_init(|| {
-        let on = std::env::var_os(var)
-            .is_none_or(|v| v != "0" && !v.eq_ignore_ascii_case("off"));
+        let on = flag_on(std::env::var_os(var).as_deref());
         tracing::info!(on, "perf: {label} ({var})");
         on
     })
 }
 
-#[inline]
-pub(crate) fn fast_heap_tables() -> bool {
-    static ON: OnceLock<bool> = OnceLock::new();
-    env_bool(&ON, "LARP_FAST_HEAP_TABLES", "fast heap table cache")
+/// Whether a flag's value leaves its optimization on: unset, or anything but
+/// `0` / `off`. The value is trimmed first: `set LARP_UPLOAD_ARENA_SHARED=0 ` in a
+/// `.cmd` keeps the space, and the switch must still turn the path off.
+fn flag_on(value: Option<&std::ffi::OsStr>) -> bool {
+    value
+        .and_then(|v| v.to_str())
+        .map(str::trim)
+        .is_none_or(|v| v != "0" && !v.eq_ignore_ascii_case("off"))
 }
 
-/// Deduplicate and coalesce redundant `D3D12_GLOBAL_BARRIER` entries within a
-/// single title `Barrier()` call (`LARP_BARRIER_DEDUP=0` turns it off).
+/// Texture events' upload arenas (`crate::texevents`): one thread makes the
+/// next arena while the others wait for it, arenas made and not needed are
+/// kept as spares, and the next is made in the background while the current
+/// one is in use (`LARP_UPLOAD_ARENA_SHARED`, default on). Off: every
+/// thread short of room makes an arena of its own and all but one are let go.
 #[inline]
-pub(crate) fn barrier_dedup() -> bool {
+pub(crate) fn upload_arena_shared() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
-    env_bool(&ON, "LARP_BARRIER_DEDUP", "global barrier deduplication")
+    env_bool(&ON, "LARP_UPLOAD_ARENA_SHARED", "shared texture upload arenas")
 }
 
-/// Recording and submission hot-path fast paths: cached `list7` calls without
-/// per-draw COM `QueryInterface`, paired PSO+root keeps under one lock, and
-/// reused thread-local `sent_objects` set (`LARP_DRAW_FAST=0` turns it off).
+/// Heaps of placed buffers (`crate::heaps`): one thread at a time makes a
+/// heap of a kind and the others short of room wait for it; upload heaps are
+/// made ahead in the background when their room runs low
+/// (`LARP_HEAP_GROW_ONE`, default on).
 #[inline]
-pub(crate) fn draw_fast() -> bool {
+pub(crate) fn heap_grow_one() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     env_bool(
         &ON,
-        "LARP_DRAW_FAST",
-        "cached list7 calls, paired keeps, and reused submit set",
+        "LARP_HEAP_GROW_ONE",
+        "one heap creation per kind at a time, upload heaps ahead",
     )
 }
 
+/// Read-only title textures committed not resident and made resident by the
+/// paging queue, the host queues waiting for it (`crate::residency`,
+/// `LARP_ASYNC_RESIDENT`, default on).
 #[inline]
-pub(crate) fn opt_copy_batch() -> bool {
+pub(crate) fn async_resident() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
-    env_bool(&ON, "LARP_OPT_COPY_BATCH", "copy-upload batching & coalescing")
+    env_bool(&ON, "LARP_ASYNC_RESIDENT", "asynchronous residency of new read-only textures")
 }
 
+/// Refill spares in the background once a quarter of the arena is used.
 #[inline]
-pub(crate) fn opt_view_mirror() -> bool {
+pub(crate) fn upload_arena_ahead() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
-    env_bool(&ON, "LARP_OPT_VIEW_MIRROR", "descriptor view mirror fast path")
+    env_bool(&ON, "LARP_UPLOAD_ARENA_AHEAD", "background texture upload arena refill")
 }
 
+/// Retain bounded upload capacity across bursts, subject to memory pressure.
 #[inline]
-pub(crate) fn opt_list_reuse() -> bool {
+pub(crate) fn upload_heap_retain() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
-    env_bool(&ON, "LARP_OPT_LIST_REUSE", "command-list reset/recycle fast path")
+    env_bool(&ON, "LARP_UPLOAD_HEAP_RETAIN", "bounded upload heap reserve")
 }
 
-#[inline]
-pub(crate) fn opt_release_held() -> bool {
-    static ON: OnceLock<bool> = OnceLock::new();
-    env_bool(
-        &ON,
-        "LARP_OPT_RELEASE_HELD",
-        "non-blocking release_held + bounded COM reaper",
-    )
-}
+#[cfg(test)]
+mod tests {
+    use super::flag_on;
+    use std::ffi::OsStr;
 
-#[inline]
-pub(crate) fn opt_copy_on_graphics() -> bool {
-    static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| {
-        let on = std::env::var_os("LARP_COPY_ON_GRAPHICS")
-            .is_some_and(|v| v == "1" || v.eq_ignore_ascii_case("on"));
-        tracing::info!(
-            on,
-            "perf: inline buffer uploads on graphics queue (LARP_COPY_ON_GRAPHICS)"
-        );
-        on
-    })
-}
+    #[test]
+    fn unset_or_other_values_leave_the_optimization_on() {
+        assert!(flag_on(None));
+        assert!(flag_on(Some(OsStr::new("1"))));
+        assert!(flag_on(Some(OsStr::new("on"))));
+        assert!(flag_on(Some(OsStr::new(""))));
+    }
 
-/// Batch pre-submit `pieces`, `bufobj`, and `heapfeed` `CopyBufferRegion`
-/// uploads directly onto the submission's `pre_lists` graphics command list
-/// with resource-scoped `D3D12_BUFFER_BARRIER`s. Default OFF (opt-in `=1`):
-/// on RX 9070 XT the `SYNC_ALL` buffer barriers on `fed_buffer` across 12+
-/// submissions/frame regressed GPU frame time by ~3 ms vs async `copy_queue`.
-#[inline]
-pub(crate) fn opt_inline_pre_copies() -> bool {
-    static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| {
-        let on = std::env::var_os("LARP_INLINE_PRE_COPIES")
-            .is_some_and(|v| v == "1" || v.eq_ignore_ascii_case("on"));
-        tracing::info!(
-            on,
-            "perf: batched pre-submit inline buffer copies on graphics queue (LARP_INLINE_PRE_COPIES)"
-        );
-        on
-    })
-}
-
-/// Offload `copy_send_refs` (`copy_trim` + `copy_rec` + `copy_exec`) onto a
-/// dedicated `larp-copy` background thread at the start of `Host::submit()`,
-/// overlapping `copy_queue` work with `steps`, `preludes`, and `texture_send`
-/// while firing SDMA uploads 2-3 ms earlier. Default ON; disable with
-/// `LARP_ASYNC_COPY_SEND=0`.
-#[inline]
-pub(crate) fn opt_async_copy_send() -> bool {
-    static ON: OnceLock<bool> = OnceLock::new();
-    env_bool(
-        &ON,
-        "LARP_ASYNC_COPY_SEND",
-        "async larp-copy worker overlapping copy_queue recording with submit",
-    )
-}
-
-/// Parallelize unmade-texture creation inside `Host::texture_send()` across
-/// a persistent worker pool (does not parallelize lock-bound `tex_mirrors`
-/// or `mips_remake`). Default ON; disable with `LARP_PARALLEL_SUBMIT=0`.
-/// Run `Host::texture_send` on the `larp-texsend` thread while the
-/// submitting thread does the small sends, tile mappings and card checks,
-/// joined before the lists are sent. Default ON; `LARP_PAR_TEXTURE_SEND=0`
-/// keeps it on the submitting thread.
-#[inline]
-pub(crate) fn opt_par_texture_send() -> bool {
-    static ON: OnceLock<bool> = OnceLock::new();
-    env_bool(&ON, "LARP_PAR_TEXTURE_SEND", "texture sends on their own thread")
-}
-
-#[inline]
-pub(crate) fn opt_parallel_submit() -> bool {
-    static ON: OnceLock<bool> = OnceLock::new();
-    env_bool(
-        &ON,
-        "LARP_PARALLEL_SUBMIT",
-        "parallel submit workers for unmade texture creation",
-    )
-}
-
-#[inline]
-pub(crate) fn opt_skip_empty_lists() -> bool {
-    static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| {
-        let on = std::env::var_os("LARP_SKIP_EMPTY_LISTS")
-            .or_else(|| std::env::var_os("LARP_OPT_SKIP_UNTOUCHED_LISTS"))
-            .is_none_or(|v| {
-                let s = v.to_string_lossy();
-                !matches!(s.trim().to_ascii_lowercase().as_str(), "0" | "off" | "false" | "no")
-            });
-        tracing::info!(
-            on,
-            "perf: skip submitting untouched empty command lists (LARP_SKIP_EMPTY_LISTS)"
-        );
-        on
-    })
+    #[test]
+    fn zero_or_off_turn_it_off_even_with_spaces() {
+        for v in ["0", "off", "OFF", "Off", "0 ", " 0", "off ", "\t0\r\n"] {
+            assert!(!flag_on(Some(OsStr::new(v))), "{v:?} should turn the flag off");
+        }
+    }
 }

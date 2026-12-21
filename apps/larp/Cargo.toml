@@ -1,11 +1,15 @@
 [package]
 name = "larp"
 description = "Command-line front end: inspect, census, convert, run."
-version.workspace = true
+version = "0.7.7"
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
 publish.workspace = true
+
+[[bin]]
+name = "larp"
+path = "src/main.rs"
 
 [dependencies]
 larp-core.workspace = true
@@ -14,20 +18,26 @@ larp-loader.workspace = true
 larp-hle.workspace = true
 larp-shader = { workspace = true, features = ["host"] }
 larp-game.workspace = true
+# Only for the diagnostics build's counting allocator (`main.rs` `HEAP`).
+larp-gpu.workspace = true
+mimalloc.workspace = true
 anyhow.workspace = true
 blake3.workspace = true
 memchr.workspace = true
 clap.workspace = true
 walkdir.workspace = true
 larp-tracy.workspace = true
+larp-ultrawide.workspace = true
+larp-cheats.workspace = true
 tracing.workspace = true
-windows-sys = { workspace = true, features = ["Win32_Foundation", "Win32_System_LibraryLoader"] }
 
 [features]
+replay = ["larp-gpu/replay"]
 # Debug-level logs and the debugging switches (frame capture, stack dumps,
 # the host debug layer, scripted keys). Off in a plain release build.
 diagnostics = [
     "larp-core/diagnostics",
+    "larp-gpu/diagnostics",
     "larp-hle/diagnostics",
     "larp-loader/diagnostics",
     "larp-shader/diagnostics",
@@ -39,6 +49,9 @@ tracy = ["larp-tracy/tracy"]
 # NVIDIA's Aftermath on Windows (`larp-gpu` `aftermath.rs`, `LARP_AFTERMATH`): built only
 # when asked for (`--features aftermath`).
 aftermath = ["larp-hle/aftermath"]
+# Periodically flush LLVM PGO counters during -Cprofile-generate training runs
+# (VODKA exits via TerminateProcess so atexit handlers do not run).
+pgo-flush = []
 
 [lints]
 workspace = true

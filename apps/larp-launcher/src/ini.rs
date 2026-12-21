@@ -19,6 +19,8 @@ fn parse_entry(line: &str) -> Option<(&str, &str)> {
 fn section_name(page: Page) -> &'static str {
     match page {
         Page::Picture => "picture",
+        Page::ReShade => "reshade",
+        Page::Overlay => "overlay",
         Page::Untested => "untested",
     }
 }
@@ -49,6 +51,16 @@ impl IniDoc {
             "[picture]".to_owned(),
         ];
         for s in SETTINGS.iter().filter(|s| s.page == Page::Picture) {
+            lines.push(format!("{} = default", s.key));
+        }
+        lines.push(String::new());
+        lines.push("[reshade]".to_owned());
+        for s in SETTINGS.iter().filter(|s| s.page == Page::ReShade) {
+            lines.push(format!("{} = default", s.key));
+        }
+        lines.push(String::new());
+        lines.push("[overlay]".to_owned());
+        for s in SETTINGS.iter().filter(|s| s.page == Page::Overlay) {
             lines.push(format!("{} = default", s.key));
         }
         lines.push(String::new());

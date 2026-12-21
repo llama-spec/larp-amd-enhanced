@@ -121,8 +121,11 @@ static ASKED: AtomicBool = AtomicBool::new(false);
 static PACED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
 /// How Anti-Lag 2 stands, for the F9 panel: `None` while it is not asked for; else whether
-/// the driver runs it now (off while frame generation paces the queue) and the frames it paced.
+/// the driver or our custom GPU-Timed title-frame pacer runs it now and the frames paced.
 pub fn status() -> Option<(bool, u64)> {
+    if crate::frame_pacer::is_active() {
+        return Some((true, crate::frame_pacer::paced_count()));
+    }
     WANTED.load(Relaxed).then(|| (GIVEN.load(Relaxed) == MODE_ON, PACED.load(Relaxed)))
 }
 const NONE: u32 = u32::MAX;
@@ -220,13 +223,31 @@ fn create(device: &windows::Win32::Graphics::Direct3D12::ID3D12Device) -> Result
 /// given at the next tick, once, and then nothing.
 pub fn tick_start() {
     let wanted = wanted();
+    let fg = fg_enabled();
+    if let Some(target_state) = crate::frame_pacer::should_handle_tick(wanted, fg) {
+        // Ensure AMD's driver Anti-Lag 2 is told OFF before our custom title-frame GPU pacer takes over.
+        if GIVEN.load(Relaxed) == MODE_ON {
+            let _one = GIVING.lock().unwrap_or_else(PoisonError::into_inner);
+            if GIVEN.load(Relaxed) == MODE_ON {
+                if let Some(api) = api(false) {
+                    let _ = api.update(MODE_OFF);
+                }
+                GIVEN.store(MODE_OFF, Relaxed);
+            }
+        }
+        if crate::frame_pacer::tick_input(target_state, 0) {
+            return;
+        }
+    } else {
+        crate::frame_pacer::disable();
+    }
     // Off, and the driver is not on (never told, or already told off):
     // nothing to load or take back. This is all a tick costs without the
     // option, before and after it was ever on.
     if !wanted && GIVEN.load(Relaxed) != MODE_ON {
         return;
     }
-    let run = should_run(wanted, fg_enabled());
+    let run = should_run(wanted, fg);
     let mode = if run { MODE_ON } else { MODE_OFF };
     let _one = GIVING.lock().unwrap_or_else(PoisonError::into_inner);
     let given = GIVEN.load(Relaxed);

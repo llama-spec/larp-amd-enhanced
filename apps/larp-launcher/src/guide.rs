@@ -140,17 +140,67 @@ fn guide_parts(key: &str) -> (Group, Impact, &'static str) {
         "upscaler_sharpening" => (
             Group::EngineMisc,
             Impact::Visual,
-            "Crisps up FSR/DLSS output at zero FPS cost. 0.2 to 0.4 removes softness without oversharpening.",
+            "Crisps up FSR/DLSS/XeSS output at near-zero FPS cost. 0.2 to 0.7 removes softness without oversharpening.",
+        ),
+        "upscaler_sharpener" => (
+            Group::EngineMisc,
+            Impact::Visual,
+            "Sharpening filter for FSR, DLSS, and XeSS: 'fsr' uses FSR's native built-in RCAS (zero extra pass on FSR; AMD RCAS on DLSS/XeSS), 'rcas' runs HDR-safe AMD RCAS, 'cas' runs AMD CAS micro-contrast. Switches live.",
+        ),
+        "graphics_preset" => (
+            Group::RayTracing,
+            Impact::BigFps,
+            "Console preset loaded at boot: PS5 Pro unlocks higher RT reflection, GI and shadow quality (recommended on 16 GB+ GPUs like RX 9070 XT). Needs restart.",
+        ),
+        "fsr4_model" => (
+            Group::EngineMisc,
+            Impact::MediumFps,
+            "Selects which FSR 4 neural network provider runs: Auto, FP8 (RDNA 4 native), INT8, INT8 RDNA2, or Lite (fastest). Applies on upscaler reset.",
+        ),
+        "fsr_ray_regeneration" => (
+            Group::RayTracing,
+            Impact::Visual,
+            "AMD FidelityFX ML 3-signal RT denoiser (v1.2.1): denoises Reflections, Indirect Diffuse GI, and Distant Shadows. Requires amd_fidelityfx_denoiser_dx12.dll.",
+        ),
+        "radiance_cache" => (
+            Group::RayTracing,
+            Impact::BigFps,
+            "In-frame GI screen-probe radiance cache that skips ~55% of redundant RT GI rays per frame for a major FPS boost on RDNA 4. Switches live.",
+        ),
+        "rt_shadow_accuracy" => (
+            Group::RayTracing,
+            Impact::Visual,
+            "Linearizes RT local shadow mask unpack and composites secondary hair/non-BVH shadows (fixes dark crushed shadows and missing hair shadows). On by default.",
+        ),
+        "sun_shadow_fix" => (
+            Group::ShadowsLighting,
+            Impact::Visual,
+            "Patches sun shadow cascade 2 & 3 tile classifiers to full-tile mode to eliminate distant checkerboard shadow artifacts. Needs restart.",
         ),
         "frame_generation" => (
             Group::EngineMisc,
             Impact::BigFps,
-            "Generates extra frames between real frames (2x doubles displayed FPS). Adds slight input lag; best above 45 base FPS.",
+            "Generates extra frames between real frames (2x, 3x, or 4x on FSR 4 ML MFG and DLSS). Uses precision hybrid spin-wait pacing for silky motion.",
         ),
         "frame_generator" => (
             Group::EngineMisc,
             Impact::BigFps,
-            "Choose FSR on AMD cards or DLSS on NVIDIA RTX 40/50 cards when Frame Generation is enabled.",
+            "Choose FSR on AMD cards (supports 2x/3x/4x Multi-Frame Gen on FSR 4 ML) or DLSS on NVIDIA RTX 40/50 cards.",
+        ),
+        "fsr_mfg_lean" => (
+            Group::EngineMisc,
+            Impact::Visual,
+            "Controls how strongly FSR 3x/4x generated frames lean toward the nearer real frame (1-12, default 2). Higher reduces ghosting on fast pans. Live.",
+        ),
+        "fsr_mfg_decisive" => (
+            Group::EngineMisc,
+            Impact::Visual,
+            "Sharpens FSR 3x/4x ML blend weights (1 = stock, 2-3 = crisper fast moving edges with less double-vision). Live.",
+        ),
+        "frame_pacer" => (
+            Group::EngineMisc,
+            Impact::Latency,
+            "Title-frame D3D12 GPU pacer (Anti-Lag 2 control law): Auto keeps Anti-Lag active even during Frame Gen; GPU-Timed runs always; GPU Wait gives lowest latency.",
         ),
         "reflex" => (
             Group::EngineMisc,
@@ -405,15 +455,26 @@ pub struct RuntimeConfig {
     pub kept_mips_mb: String,       // "" = auto, or MB (LARP_KEPT_MIPS_MB)
     pub rt_positions_mb: String,    // "" = 512 default, or MB (LARP_RT_POSITIONS_MB)
     pub texture_workers: String,    // "" = auto, or count (LARP_TEXTURE_WORKERS)
+    pub render_threads: String,     // "5".."8" (LARP_SUBRENDER_WORKERS, default "8")
+    pub pipeline_threads: String,   // "1".."32" (LARP_PRELOAD_THREADS / LARP_PIPELINE_WORKERS, default max)
+    pub in_world_pipeline_threads: String, // "1".."32" (LARP_IN_WORLD_PIPELINE_WORKERS, default max)
+    pub texevent_threads: String,   // "" = auto, or "4".."32" (LARP_TEXEVENT_THREADS)
     pub cold_skip: bool,            // LARP_COLD_SKIP (default on)
     pub cull_first: bool,           // LARP_CULL_FIRST (default on)
     pub join_edges: bool,           // LARP_JOIN_EDGES (default on on AMD)
     pub loop_exit: bool,            // LARP_LOOP_EXIT (default on on AMD)
+    pub defer_lists: bool,          // LARP_DEFER_LISTS (default on: +6.8% city FPS, 100% GPU util)
+    pub skip_intro: bool,           // LARP_SKIP_INTRO (default on)
+    pub audio_wasapi: bool,         // LARP_AUDIO_WASAPI (default on: Dolby / Windows APO bridge)
     pub keep_game_taa: bool,        // LARP_KEEP_GAME_TAA (default off)
 }
 
 impl Default for RuntimeConfig {
     fn default() -> Self {
+        let max_pipeline_threads = std::thread::available_parallelism()
+            .map(|n| n.get().clamp(1, 32))
+            .unwrap_or(8)
+            .to_string();
         Self {
             larp_exe: String::new(),
             title_exe: String::new(),
@@ -438,10 +499,17 @@ impl Default for RuntimeConfig {
             kept_mips_mb: String::new(),
             rt_positions_mb: String::new(),
             texture_workers: String::new(),
+            render_threads: "8".to_owned(),
+            pipeline_threads: max_pipeline_threads.clone(),
+            in_world_pipeline_threads: max_pipeline_threads,
+            texevent_threads: String::new(),
             cold_skip: true,
             cull_first: true,
             join_edges: true,
             loop_exit: true,
+            defer_lists: true,
+            skip_intro: true,
+            audio_wasapi: true,
             keep_game_taa: false,
         }
     }
@@ -470,10 +538,18 @@ impl RuntimeConfig {
         push("LARP_KEPT_MIPS_MB", &self.kept_mips_mb);
         push("LARP_RT_POSITIONS_MB", &self.rt_positions_mb);
         push("LARP_TEXTURE_WORKERS", &self.texture_workers);
+        push("LARP_SUBRENDER_WORKERS", &self.render_threads);
+        push("LARP_PRELOAD_THREADS", &self.pipeline_threads);
+        push("LARP_PIPELINE_WORKERS", &self.pipeline_threads);
+        push("LARP_IN_WORLD_PIPELINE_WORKERS", &self.in_world_pipeline_threads);
+        push("LARP_TEXEVENT_THREADS", &self.texevent_threads);
         push("LARP_COLD_SKIP", if self.cold_skip { "1" } else { "0" });
         push("LARP_CULL_FIRST", if self.cull_first { "1" } else { "0" });
         push("LARP_JOIN_EDGES", if self.join_edges { "1" } else { "0" });
         push("LARP_LOOP_EXIT", if self.loop_exit { "1" } else { "0" });
+        push("LARP_DEFER_LISTS", if self.defer_lists { "1" } else { "0" });
+        push("LARP_SKIP_INTRO", if self.skip_intro { "1" } else { "0" });
+        push("LARP_AUDIO_WASAPI", if self.audio_wasapi { "1" } else { "0" });
         if self.keep_game_taa {
             push("LARP_KEEP_GAME_TAA", "1");
         }
@@ -579,6 +655,8 @@ impl Preset {
         rt.cull_first = true;
         rt.join_edges = true;
         rt.loop_exit = true;
+        rt.defer_lists = true;
+        rt.skip_intro = true;
         rt.keep_game_taa = false;
         rt.stream_budget_mb.clear();
         rt.kept_mips_mb.clear();
@@ -587,7 +665,9 @@ impl Preset {
             ini.insert(k.to_owned(), v.to_owned());
         };
 
-        set("borderless", "on");
+        set("display_mode", "borderless");
+        set("antilag2", "off");
+        set("reshade_master", "off");
         set("motion_blur", "off");
         set("desired_fps", "60");
 

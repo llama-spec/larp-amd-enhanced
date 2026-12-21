@@ -1,216 +1,235 @@
-//! Video memory residency priorities (`ID3D12Device1::SetResidencyPriority`).
-//!
-//! By default WDDM assigns `D3D12_RESIDENCY_PRIORITY_HIGH` to committed render
-//! targets, depth buffers, and UAV resources, and `NORMAL` to everything else —
-//! including tier-2 alias pool heaps created with `D3D12_HEAP_FLAG_NONE` and
-//! card buffer heaps. Under VRAM pressure, WDDM can evict those hot heaps
-//! alongside cold streamed textures. Explicitly tagging priorities in D3D12's
-//! guaranteed range (`LOW`..=`HIGH`) keeps hot targets and buffers resident:
-//!
-//! - [`Priority::Critical`] (`HIGH`): committed RT/DS textures, depth twins,
-//!   sharpening/FG surfaces, card buffer heaps, and alias pool target/tier-2 heaps.
-//! - [`Priority::Elevated`] (between `NORMAL` and `HIGH`): UAV textures/buffers,
-//!   card-mapped buffers, and non-RT alias pool heaps.
-//! - default `NORMAL`, untouched: read-only and streamed textures.
-//! - [`Priority::Low`] (`LOW`): upload, read-back, and shared system memory.
-//!
-//! On by default; `LARP_RESIDENCY_PRIORITY=0` (or `off`/`false`/`no`) turns it off.
+//! Asynchronous paging for committed, read-only textures.
+//! Adapted from iPixzl/larp, a0267cf.
 
-use std::sync::OnceLock;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Mutex, OnceLock};
 
-use windows::Win32::Foundation::{E_NOINTERFACE, E_NOTIMPL};
-use windows::Win32::Graphics::Direct3D12::{
-    D3D12_RESIDENCY_PRIORITY, D3D12_RESIDENCY_PRIORITY_HIGH, D3D12_RESIDENCY_PRIORITY_LOW,
-    ID3D12Device, ID3D12Device1, ID3D12Heap, ID3D12Pageable, ID3D12Resource,
-};
+use windows::Win32::Graphics::Direct3D12::*;
 use windows::core::Interface;
 
-/// Halfway between `D3D12_RESIDENCY_PRIORITY_NORMAL` (`0x7800_0000`) and
-/// `D3D12_RESIDENCY_PRIORITY_HIGH` (`0xA001_0000`).
-const PRIORITY_ELEVATED: D3D12_RESIDENCY_PRIORITY =
-    D3D12_RESIDENCY_PRIORITY(0x9000_0000_u32 as i32);
+// Committed read-only textures can be created before paging completes.
+// Submitted lists wait on the GPU. A descriptor rewritten in place may
+// already be visible to an earlier list, so its writer waits on the CPU.
+// Placed resources stay under their heap's existing residency policy.
 
-/// A residency tier for a committed resource or a heap.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum Priority {
-    Critical,
-    Elevated,
-    Low,
+struct PagingFence {
+    fence: ID3D12Fence,
+    value: u64,
 }
 
-impl Priority {
-    const fn raw(self) -> D3D12_RESIDENCY_PRIORITY {
-        match self {
-            Self::Critical => D3D12_RESIDENCY_PRIORITY_HIGH,
-            Self::Elevated => PRIORITY_ELEVATED,
-            Self::Low => D3D12_RESIDENCY_PRIORITY_LOW,
+/// Keep the resource alive until its fence signals. Record a wait only
+/// once per queue, even across concurrent command list submissions.
+struct Pending {
+    resource: ID3D12Resource,
+    fence: ID3D12Fence,
+    value: u64,
+    waited: Vec<usize>,
+}
+
+struct Paging {
+    /// Fences whose last signal came, for the next enqueue (one fence per
+    /// enqueue in flight: the paging queue need not signal them in order).
+    free: Vec<PagingFence>,
+    pending: Vec<Pending>,
+}
+
+// VODKA owns one device for the lifetime of the process.
+static DEVICE: OnceLock<Option<ID3D12Device3>> = OnceLock::new();
+static PAGING: Mutex<Paging> = Mutex::new(Paging {
+    free: Vec::new(),
+    pending: Vec::new(),
+});
+
+/// Entries in [`Paging::pending`]: 0 lets [`gate`] and [`settle`] go by
+/// without the lock.
+static PENDING: AtomicU64 = AtomicU64::new(0);
+
+/// Textures made resident asynchronously, enqueues refused, CPU waits in
+/// [`settle`], queue waits put by [`gate`].
+static ASYNC_COUNTS: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
+
+fn paging() -> std::sync::MutexGuard<'static, Paging> {
+    PAGING.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// A resource created with CREATE_NOT_RESIDENT must be enqueued before
+/// publication. Older drivers keep the resident creation path.
+pub(crate) fn texture_heap_flag(device: &ID3D12Device) -> D3D12_HEAP_FLAGS {
+    let paging = DEVICE.get_or_init(|| {
+        if !crate::perf_flags::async_resident() {
+            return None;
         }
-    }
-}
-
-/// Cleared once the runtime says it has no `ID3D12Device1` or no `SetResidencyPriority`.
-static SUPPORTED: AtomicBool = AtomicBool::new(true);
-
-fn flag_on(value: Option<&str>) -> bool {
-    value.map(str::trim).is_none_or(|v| {
-        v != "0"
-            && !v.eq_ignore_ascii_case("off")
-            && !v.eq_ignore_ascii_case("false")
-            && !v.eq_ignore_ascii_case("no")
-    })
-}
-
-/// Whether residency priorities are enabled (`LARP_RESIDENCY_PRIORITY`, on unless 0).
-fn enabled() -> bool {
-    static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| {
-        let on = flag_on(std::env::var("LARP_RESIDENCY_PRIORITY").ok().as_deref());
-        tracing::info!(
-            on,
-            "residency: card memory priorities by kind (LARP_RESIDENCY_PRIORITY)"
-        );
-        on
-    })
-}
-
-/// Tier of a committed texture by its `D3D12_RESOURCE_FLAGS`, or `None` to
-/// leave a read-only/streamed texture at the default (`NORMAL`).
-pub(crate) fn for_texture_flags(flags: u32) -> Option<Priority> {
-    const ALLOW_RENDER_TARGET: u32 = 0x1;
-    const ALLOW_DEPTH_STENCIL: u32 = 0x2;
-    const ALLOW_UNORDERED_ACCESS: u32 = 0x4;
-    if flags & (ALLOW_RENDER_TARGET | ALLOW_DEPTH_STENCIL) != 0 {
-        Some(Priority::Critical)
-    } else if flags & ALLOW_UNORDERED_ACCESS != 0 {
-        Some(Priority::Elevated)
+        device
+            .cast::<ID3D12Device3>()
+            .map_err(|err| {
+                tracing::info!(%err, "ID3D12Device3 unavailable, using synchronous texture residency");
+            })
+            .ok()
+    });
+    if paging.is_some() {
+        D3D12_HEAP_FLAG_CREATE_NOT_RESIDENT
     } else {
-        None
+        D3D12_HEAP_FLAG_NONE
     }
 }
 
-/// Tier of an alias pool heap (`crate::poolheap`) by its `D3D12_HEAP_FLAGS`.
-pub(crate) fn for_alias_heap_flags(flags: u32) -> Priority {
-    // `D3D12_HEAP_FLAG_DENY_RT_DS_TEXTURES`: set on buffer-only and non-RT/DS heaps,
-    // clear on RT/DS heaps and tier-2 `D3D12_HEAP_FLAG_NONE` heaps.
-    const DENY_RT_DS_TEXTURES: u32 = 0x40;
-    if flags & DENY_RT_DS_TEXTURES != 0 {
-        Priority::Elevated
-    } else {
-        Priority::Critical
-    }
-}
-
-/// Sets the residency priority of a committed resource (never a placed one).
-pub(crate) fn set_resource(device: &ID3D12Device, resource: &ID3D12Resource, priority: Priority) {
-    if !enabled() || !SUPPORTED.load(Ordering::Relaxed) {
-        return;
-    }
-    if let Ok(pageable) = resource.cast::<ID3D12Pageable>() {
-        set_pageable(device, &pageable, priority);
-    }
-}
-
-/// Sets the residency priority of a heap (applies to all resources placed in it).
-pub(crate) fn set_heap(device: &ID3D12Device, heap: &ID3D12Heap, priority: Priority) {
-    if !enabled() || !SUPPORTED.load(Ordering::Relaxed) {
-        return;
-    }
-    if let Ok(pageable) = heap.cast::<ID3D12Pageable>() {
-        set_pageable(device, &pageable, priority);
-    }
-}
-
-fn set_pageable(device: &ID3D12Device, pageable: &ID3D12Pageable, priority: Priority) {
-    let Ok(device1) = device.cast::<ID3D12Device1>() else {
-        if SUPPORTED.swap(false, Ordering::Relaxed) {
-            tracing::info!("residency: no ID3D12Device1; default priorities stay");
-        }
-        return;
+/// Hands `resource`, created not resident ([`texture_heap_flag`]), to the
+/// paging queue. `false` where that was refused: the caller lets it go and
+/// creates it resident, as before.
+pub(crate) fn enqueue(device: &ID3D12Device, resource: &ID3D12Resource) -> bool {
+    let Ok(pageable) = resource.cast::<ID3D12Pageable>() else {
+        return false;
     };
-    let objects = [Some(pageable.clone())];
-    let priorities = [priority.raw()];
-    // SAFETY: one live pageable object and one priority matching count = 1.
-    match unsafe { device1.SetResidencyPriority(1, objects.as_ptr(), priorities.as_ptr()) } {
-        Ok(()) => {}
-        Err(e) if e.code() == E_NOTIMPL || e.code() == E_NOINTERFACE => {
-            if SUPPORTED.swap(false, Ordering::Relaxed) {
-                tracing::info!(
-                    error = %e,
-                    "residency: SetResidencyPriority not supported; default priorities stay"
-                );
+    let Some(Some(paging_device)) = DEVICE.get() else {
+        return false;
+    };
+    // Creation and enqueue can enter the driver. Keep them out of the lock
+    // used by queue submission. The caller has yet to publish the texture.
+    let free = paging().free.pop();
+    let mut f = match free {
+        Some(f) => f,
+        // SAFETY: a plain creation.
+        None => match unsafe { device.CreateFence::<ID3D12Fence>(0, D3D12_FENCE_FLAG_NONE) } {
+            Ok(fence) => PagingFence { fence, value: 0 },
+            Err(_) => {
+                ASYNC_COUNTS[1].fetch_add(1, Ordering::Relaxed);
+                return false;
+            }
+        },
+    };
+    let value = f.value + 1;
+    // SAFETY: a live pageable of the device and a fence of ours, used by
+    // this enqueue alone; the paging queue signals `value` once it is resident.
+    let asked = unsafe { paging_device.EnqueueMakeResident(D3D12_RESIDENCY_FLAG_NONE, &[Some(pageable)], &f.fence, value) };
+    let mut p = paging();
+    if let Err(e) = asked {
+        p.free.push(f);
+        ASYNC_COUNTS[1].fetch_add(1, Ordering::Relaxed);
+        static SAID: AtomicBool = AtomicBool::new(false);
+        if !SAID.swap(true, Ordering::Relaxed) {
+            tracing::info!(error = %e, "residency: EnqueueMakeResident refused; that texture made resident at its creation (said once)");
+        }
+        return false;
+    }
+    f.value = value;
+    p.pending.push(Pending {
+        resource: resource.clone(),
+        fence: f.fence,
+        value,
+        waited: Vec::new(),
+    });
+    PENDING.store(p.pending.len() as u64, Ordering::Release);
+    ASYNC_COUNTS[0].fetch_add(1, Ordering::Relaxed);
+    true
+}
+
+/// Takes the entries whose fence came out of the table, their fences back
+/// for the next enqueues.
+fn prune(p: &mut Paging, retired: &mut Vec<ID3D12Resource>) {
+    let mut i = 0;
+    while i < p.pending.len() {
+        // SAFETY: a plain query (`u64::MAX` once the device is removed).
+        if unsafe { p.pending[i].fence.GetCompletedValue() } >= p.pending[i].value {
+            let done = p.pending.swap_remove(i);
+            retired.push(done.resource);
+            p.free.push(PagingFence {
+                fence: done.fence,
+                value: done.value,
+            });
+        } else {
+            i += 1;
+        }
+    }
+    PENDING.store(p.pending.len() as u64, Ordering::Release);
+}
+
+/// Submit a host command list batch behind pending texture paging work.
+///
+/// # Safety
+/// The lists must be closed, valid for this queue, and their resources
+/// kept alive until the GPU completes the batch.
+pub(crate) unsafe fn execute(queue: &ID3D12CommandQueue, lists: &[Option<ID3D12CommandList>]) {
+    gate(queue);
+    // SAFETY: the caller meets ExecuteCommandLists' requirements.
+    unsafe { crate::frame_pacer::execute(queue, lists) };
+}
+
+fn gate(queue: &ID3D12CommandQueue) {
+    if PENDING.load(Ordering::Acquire) == 0 {
+        return;
+    }
+    let mut retired = Vec::new(); // Release COM references outside the paging lock.
+    let key = queue.as_raw() as usize;
+    let mut p = paging();
+    prune(&mut p, &mut retired);
+    let mut fallback = Vec::new();
+    for e in &mut p.pending {
+        if e.waited.contains(&key) {
+            continue;
+        }
+        // SAFETY: our queue and a fence of ours.
+        match unsafe { queue.Wait(&e.fence, e.value) } {
+            Ok(()) => {
+                e.waited.push(key);
+                ASYNC_COUNTS[3].fetch_add(1, Ordering::Relaxed);
+            }
+            Err(err) => {
+                // Never submit a reference to memory that is still being paged in.
+                fallback.push((e.fence.clone(), e.value));
+                static SAID: AtomicBool = AtomicBool::new(false);
+                if !SAID.swap(true, Ordering::Relaxed) {
+                    tracing::warn!(error = %err, "residency: a queue could not be told to wait for a texture's residency (said once)");
+                }
             }
         }
-        Err(e) => {
-            static SAID: AtomicBool = AtomicBool::new(false);
-            if !SAID.swap(true, Ordering::Relaxed) {
-                tracing::debug!(
-                    error = %e,
-                    ?priority,
-                    "residency: SetResidencyPriority failed (said once)"
-                );
+    }
+    drop(p);
+    for (fence, value) in fallback {
+        wait_for(&fence, value);
+    }
+}
+
+/// Before a view of `resource` is written where a list already sent may
+/// read it: waits (on this thread) until the resource is resident, if its
+/// residency is still pending.
+pub(crate) fn settle(resource: &ID3D12Resource) {
+    if PENDING.load(Ordering::Acquire) == 0 {
+        return;
+    }
+    let mut retired = Vec::new();
+    let key = resource.as_raw() as usize;
+    let wait = {
+        let mut p = paging();
+        prune(&mut p, &mut retired);
+        p.pending
+            .iter()
+            .find(|e| e.resource.as_raw() as usize == key)
+            .map(|e| (e.fence.clone(), e.value))
+    };
+    if let Some((fence, value)) = wait {
+        ASYNC_COUNTS[2].fetch_add(1, Ordering::Relaxed);
+        let _zone = larp_tracy::zone!("residency: a view waits for its texture");
+        wait_for(&fence, value);
+    }
+}
+
+fn wait_for(fence: &ID3D12Fence, value: u64) {
+    // SAFETY: a null event waits synchronously. On failure, poll until
+    // completion or device removal (GetCompletedValue returns u64::MAX).
+    unsafe {
+        if fence
+            .SetEventOnCompletion(value, windows::Win32::Foundation::HANDLE::default())
+            .is_err()
+        {
+            while fence.GetCompletedValue() < value {
+                std::thread::yield_now();
             }
         }
     }
 }
 
-#[cfg(test)]
-mod tests {
-    use super::{Priority, flag_on, for_alias_heap_flags, for_texture_flags};
-    use windows::Win32::Graphics::Direct3D12::{
-        D3D12_HEAP_FLAG_ALLOW_ONLY_BUFFERS, D3D12_HEAP_FLAG_ALLOW_ONLY_NON_RT_DS_TEXTURES,
-        D3D12_HEAP_FLAG_ALLOW_ONLY_RT_DS_TEXTURES, D3D12_HEAP_FLAG_NONE,
-        D3D12_RESIDENCY_PRIORITY_MAXIMUM, D3D12_RESIDENCY_PRIORITY_MINIMUM,
-        D3D12_RESIDENCY_PRIORITY_NORMAL,
-    };
-
-    #[test]
-    fn on_unless_turned_off() {
-        assert!(flag_on(None));
-        assert!(flag_on(Some("1")));
-        assert!(flag_on(Some("")));
-        for off in ["0", "off", "OFF", "false", "no", " 0 ", "off\r\n"] {
-            assert!(!flag_on(Some(off)), "{off:?}");
-        }
-    }
-
-    #[test]
-    fn tiers_in_order_within_the_guaranteed_range() {
-        let [min, low, normal, elevated, critical, max] = [
-            D3D12_RESIDENCY_PRIORITY_MINIMUM,
-            Priority::Low.raw(),
-            D3D12_RESIDENCY_PRIORITY_NORMAL,
-            Priority::Elevated.raw(),
-            Priority::Critical.raw(),
-            D3D12_RESIDENCY_PRIORITY_MAXIMUM,
-        ]
-        .map(|p| p.0 as u32);
-        assert!(min < low && low < normal && normal < elevated && elevated < critical && critical < max);
-    }
-
-    #[test]
-    fn alias_heap_tiers() {
-        assert_eq!(
-            for_alias_heap_flags(D3D12_HEAP_FLAG_ALLOW_ONLY_RT_DS_TEXTURES.0 as u32),
-            Priority::Critical
-        );
-        assert_eq!(for_alias_heap_flags(D3D12_HEAP_FLAG_NONE.0 as u32), Priority::Critical);
-        assert_eq!(
-            for_alias_heap_flags(D3D12_HEAP_FLAG_ALLOW_ONLY_NON_RT_DS_TEXTURES.0 as u32),
-            Priority::Elevated
-        );
-        assert_eq!(
-            for_alias_heap_flags(D3D12_HEAP_FLAG_ALLOW_ONLY_BUFFERS.0 as u32),
-            Priority::Elevated
-        );
-    }
-
-    #[test]
-    fn texture_tiers() {
-        assert_eq!(for_texture_flags(0), None);
-        assert_eq!(for_texture_flags(0x8), None);
-        assert_eq!(for_texture_flags(0x1), Some(Priority::Critical));
-        assert_eq!(for_texture_flags(0x2 | 0x4), Some(Priority::Critical));
-        assert_eq!(for_texture_flags(0x4), Some(Priority::Elevated));
-    }
+/// For the line of `crate::made`: textures made resident asynchronously,
+/// enqueues refused, views that waited, queue waits.
+pub(crate) fn async_counts() -> [u64; 4] {
+    ASYNC_COUNTS.each_ref().map(|c| c.load(Ordering::Relaxed))
 }

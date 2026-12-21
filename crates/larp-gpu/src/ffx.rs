@@ -26,9 +26,6 @@ pub const PARAMETER: u32 = 6;
 /// Description types (`ffx_api.h`, `ffx_api_dx12.h`, `ffx_upscale.h`,
 /// `ffx_framegeneration.h`).
 pub const QUERY_GET_VERSIONS: u64 = 4;
-/// `FFX_API_DESC_TYPE_OVERRIDE_VERSION` (`ffxOverrideVersion`): chained to a
-/// creation, it pins the effect to one version id of [`versions`].
-pub const OVERRIDE_VERSION: u64 = 5;
 pub const QUERY_GET_PROVIDER_VERSION: u64 = 6;
 pub const CREATE_BACKEND_DX12: u64 = 0x0000_0002;
 pub const CREATE_UPSCALE: u64 = 0x0001_0000;
@@ -45,11 +42,16 @@ pub const DISPATCH_FRAMEGENERATION_PREPARE_CAMERAINFO: u64 = 0x0002_000A;
 pub const QUERY_FRAMEGENERATION_GPU_MEMORY_USAGE: u64 = 0x0002_0007;
 pub const DISPATCH_FRAMEGENERATION_PREPARE_V2: u64 = 0x0002_000C;
 pub const CREATE_FRAMEGENERATION_VERSION: u64 = 0x0002_000E;
-/// The frame generation swap chain (`ffx_api_framegeneration_dx12.h`):
-/// wrapping a swap chain, its version, and waiting for its presents.
-pub const CREATE_FGSWAPCHAIN_WRAP_DX12: u64 = 0x0003_0001;
-pub const DISPATCH_FGSWAPCHAIN_WAIT_FOR_PRESENTS_DX12: u64 = 0x0003_0007;
-pub const CREATE_FGSWAPCHAIN_VERSION_DX12: u64 = 0x0003_000B;
+/// FSR Ray Regeneration / Denoiser (`ffx_denoiser.h`, `FFX_API_EFFECT_ID_DENOISER = 0x0005_0000`).
+pub const CREATE_DENOISER: u64 = 0x0005_0001;
+pub const CONFIGURE_DENOISER_KEYVALUE: u64 = 0x0005_0021;
+pub const DISPATCH_DENOISER: u64 = 0x0005_0041;
+pub const DISPATCH_DENOISER_AMBIENT_OCCLUSION: u64 = 0x0005_0043;
+pub const DISPATCH_DENOISER_DIRECT_DIFFUSE: u64 = 0x0005_0044;
+pub const DISPATCH_DENOISER_DIRECT_SPECULAR: u64 = 0x0005_0045;
+pub const DISPATCH_DENOISER_INDIRECT_DIFFUSE: u64 = 0x0005_0047;
+pub const DISPATCH_DENOISER_INDIRECT_SPECULAR: u64 = 0x0005_0048;
+pub const QUERY_DENOISER_GPU_MEMORY_USAGE: u64 = 0x0005_0082;
 
 /// `FfxApiResourceState`: the state a resource named in a description is
 /// in, and is left in, around the call that records with it.
@@ -57,12 +59,31 @@ pub const STATE_UNORDERED_ACCESS: u32 = 1 << 1;
 pub const STATE_COMPUTE_READ: u32 = 1 << 2;
 pub const STATE_PIXEL_COMPUTE_READ: u32 = (1 << 3) | (1 << 2);
 
-/// `ffxOverrideVersion`: forces a specific FidelityFX provider version ID
-/// (e.g. forcing FSR 3.1.x on RDNA 4 via `LARP_FSR_VERSION=3`).
-#[repr(C)]
-pub struct OverrideVersion {
-    pub header: Header,
-    pub version_id: u64,
+/// `FfxApiResourceState` bits as the legacy D3D12 states the runtime's
+/// barriers give them (`ffxGetDX12StateFromResourceState`). FSR historically
+/// uses the known bits. Optional inputs need a checked source layout.
+pub(crate) fn legacy_state(state: u32) -> u32 {
+    const MAP: [(u32, u32); 9] = [
+        (STATE_UNORDERED_ACCESS, 0x8),
+        (STATE_COMPUTE_READ, 0x40),
+        (1 << 3, 0x80),   // pixel read
+        (1 << 4, 0x800),  // copy source
+        (1 << 5, 0x400),  // copy destination
+        (1 << 6, 0x200),  // indirect argument
+        (1 << 8, 0x4),    // render target
+        (1 << 9, 0x10),   // depth attachment
+        (1 << 0, 0),      // common
+    ];
+    MAP.iter().filter(|(bit, _)| state & bit != 0).fold(0, |s, (_, legacy)| s | legacy)
+}
+
+/// A texture may combine read states, but a write layout stands alone.
+/// Neither an unsupported bit nor an empty state means COMMON (bit 0).
+pub(crate) fn texture_legacy_state(state: u32) -> Option<u32> {
+    const READS: u32 = STATE_PIXEL_COMPUTE_READ | (1 << 4);
+    const SINGLE: u32 = (1 << 0) | STATE_UNORDERED_ACCESS | (1 << 5) | (1 << 8) | (1 << 9);
+    let readable = state != 0 && state & !READS == 0;
+    (readable || (state.is_power_of_two() && state & SINGLE != 0)).then(|| legacy_state(state))
 }
 
 /// `FfxApiResourceDescription`.
@@ -260,6 +281,15 @@ pub fn api() -> Option<&'static Api> {
     API.get()
 }
 
+/// Whether the host device is removed. The runtime is then not called: its
+/// frame generation makes objects of the device, which a removed device
+/// does not make, and calls them through the null it was given (an access
+/// violation reading 0 in `amd_fidelityfx_framegeneration_dx12.dll`, with
+/// `this` null, while the title's work had removed the device).
+pub fn device_removed() -> bool {
+    crate::descriptor::host::device_removed().is_some()
+}
+
 /// A [`BackendDx12`] for the host device; `None` before the device is made.
 pub fn backend() -> Option<BackendDx12> {
     let host = crate::host::host()?;
@@ -283,6 +313,8 @@ fn export(module: usize, name: &std::ffi::CStr) -> Result<usize, String> {
 /// newest first as the runtime lists them: (id, name).
 pub fn versions(create_desc_type: u64) -> Vec<(u64, String)> {
     let (Some(api), Some(host)) = (api(), crate::host::host()) else { return Vec::new() };
+    // Discovery enters the provider twice. Device loss can occur between queries.
+    if device_removed() { return Vec::new() }
     let mut count = 0u64;
     let mut q = GetVersions {
         header: Header::new(QUERY_GET_VERSIONS),
@@ -293,7 +325,7 @@ pub fn versions(create_desc_type: u64) -> Vec<(u64, String)> {
         names: std::ptr::null_mut(),
     };
     // SAFETY: the runtime's query with no context; it writes the count.
-    if unsafe { (api.query)(std::ptr::null_mut(), &mut q.header) } != OK || count == 0 {
+    if unsafe { (api.query)(std::ptr::null_mut(), &mut q.header) } != OK || count == 0 || device_removed() {
         return Vec::new();
     }
     let mut ids = vec![0u64; count as usize];
@@ -378,6 +410,8 @@ fn load() -> Result<String, String> {
         if v.is_empty() { "none".to_owned() } else { v.join(", ") }
     };
     let upscaler = names(CREATE_UPSCALE);
+    crate::ffx_models::hook_loaded_upscaler();
     let framegeneration = names(CREATE_FRAMEGENERATION);
-    Ok(format!("FidelityFX loader {path}; upscaler versions {upscaler}; frame generation versions {framegeneration}"))
+    let denoiser = names(CREATE_DENOISER);
+    Ok(format!("FidelityFX loader {path}; upscaler versions {upscaler}; frame generation versions {framegeneration}; denoiser versions {denoiser}"))
 }

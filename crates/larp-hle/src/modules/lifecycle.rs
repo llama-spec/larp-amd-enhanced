@@ -160,57 +160,6 @@ fn hook(hwnd: HWND) {
         wm::SetPropW(hwnd, TITLE_PROC, title as *mut c_void);
         wm::SetWindowLongPtrW(hwnd, wm::GWLP_WNDPROC, window_proc as *const () as isize);
     }
-    super::theme::apply(hwnd);
-    super::gameinput::mnk::register_raw_mouse(hwnd);
-}
-
-/// Mouse and keyboard's share of the window's messages
-/// (`super::gameinput::mnk`): `Some` answers the message, the title does not see it.
-fn mouse_and_keyboard(hwnd: HWND, message: u32, wparam: WPARAM, lparam: LPARAM) -> Option<LRESULT> {
-    use super::gameinput::mnk;
-    if !mnk::enabled() {
-        return None;
-    }
-    match message {
-        wm::WM_INPUT if mnk::mouse_captured() => {
-            mnk::on_raw_input(lparam);
-            return Some(0);
-        }
-        wm::WM_SETCURSOR if mnk::native_mouse_enabled() && (lparam & 0xffff) == wm::HTCLIENT as isize => {
-            // SAFETY: plain cursor calls on the window's thread.
-            unsafe {
-                wm::SetCursor(if mnk::mouse_captured() {
-                    std::ptr::null_mut()
-                } else {
-                    wm::LoadCursorW(std::ptr::null_mut(), wm::IDC_ARROW)
-                });
-            }
-            return Some(1);
-        }
-        wm::WM_LBUTTONDOWN | wm::WM_LBUTTONUP | wm::WM_RBUTTONDOWN | wm::WM_RBUTTONUP | wm::WM_MBUTTONDOWN
-        | wm::WM_MBUTTONUP => {
-            if mnk::on_button(message) {
-                return Some(0);
-            }
-        }
-        wm::WM_KILLFOCUS | wm::WM_NCDESTROY => mnk::on_focus_lost(),
-        wm::WM_MOVE | wm::WM_SIZE => mnk::refresh_cursor_clip(hwnd),
-        wm::WM_KEYDOWN if (lparam & (1 << 30)) == 0 => match wparam as u32 {
-            mnk::VK_TOGGLE => {
-                mnk::toggle_capture();
-                return Some(0);
-            }
-            mnk::VK_SENS_DOWN if mnk::native_mouse_enabled() => {
-                mnk::adjust_mouse_sensitivity(1.0 / 1.15);
-            }
-            mnk::VK_SENS_UP if mnk::native_mouse_enabled() => {
-                mnk::adjust_mouse_sensitivity(1.15);
-            }
-            _ => {}
-        },
-        _ => {}
-    }
-    None
 }
 
 extern "system" fn window_proc(
@@ -219,9 +168,12 @@ extern "system" fn window_proc(
     wparam: WPARAM,
     lparam: LPARAM,
 ) -> LRESULT {
-    // A user close (close button, Alt+F4, window or taskbar menu); a
-    // console title never sees one, nor a WM_CLOSE from it.
-    if message == wm::WM_SYSCOMMAND && wparam & 0xFFF0 == wm::SC_CLOSE as usize {
+    // A close: the user's (close button, Alt+F4, window or taskbar menu),
+    // or a WM_CLOSE sent to the window from outside (Task Manager's End
+    // task, taskkill without /F, a tool). A console title never sees
+    // either; passed on, a WM_CLOSE reaches the title's procedure, which
+    // destroys the window under the swap chain and frame generation.
+    if larp_gpu::closes_game_window(hwnd, message, wparam) {
         end_title("window closed", Box::new(|| {}));
         return 0;
     }
@@ -237,19 +189,12 @@ extern "system" fn window_proc(
     // Alt+Enter is the layer's (a console title has no such key): the
     // window the picture is shown in becomes a borderless one over its
     // monitor, or goes back.
-    if message == wm::WM_SETTINGCHANGE {
-        super::theme::apply_for_setting(hwnd, lparam);
-    }
     if larp_gpu::alt_enter(hwnd, message, wparam, lparam) {
         return 0;
     }
-    // Darner's mouse and keyboard (`LARP_MNK=1`) take the window's mouse and key messages
-    // in place of the built-in mouse and keyboard, which then sees none of them.
-    if let Some(answer) = mouse_and_keyboard(hwnd, message, wparam, lparam) {
-        return answer;
-    }
-    if !super::gameinput::mnk::enabled() && super::gameinput::mouse::handle_window_message(hwnd, message, wparam, lparam) {
-        return 0;
+    // Mouse and keyboard (`gameinput::mnk`): buttons, the wheel, the cursor.
+    if let Some(handled) = larp_gpu::window_input(hwnd, message, wparam, lparam) {
+        return handled;
     }
     // SAFETY: the procedure `hook` stored, called the way the system would.
     unsafe {
@@ -260,6 +205,20 @@ extern "system" fn window_proc(
         let title = std::mem::transmute::<*mut c_void, wm::WNDPROC>(title);
         wm::CallWindowProcW(title, hwnd, message, wparam, lparam)
     }
+}
+
+/// The window the picture is shown in is gone (`larp_gpu::on_window_gone`:
+/// destroyed under the swap chain): the title ends as on a close, with no
+/// `std::process::exit`, whose DLL teardown would run under the frame
+/// generation threads.
+pub(crate) fn window_gone() {
+    end_title("window gone", Box::new(|| {}));
+}
+
+/// Stop accepting async saves and drain pending commits while the save
+/// workers are still running. Call only when the title is ending.
+pub fn drain_saves() {
+    super::xgamesave::shutdown();
 }
 
 /// Suspends the title as the console does when it ends it, runs `then`
@@ -278,6 +237,9 @@ pub(crate) fn end_title(why: &'static str, then: Box<dyn FnOnce() + Send>) {
         let mut then = then.lock().unwrap_or_else(|e| e.into_inner());
         tracing::info!("title: ending ({how})");
         if let Some(then) = then.take() {
+            // Suspend routines can submit saves. Drain before relaunch or
+            // termination even when the suspend deadline won the race.
+            drain_saves();
             then();
         }
         end();
@@ -356,8 +318,12 @@ pub fn wait_for_previous() {
 }
 
 fn end() {
+    // Release stiff DualSense triggers and stop pad rumble before ending.
+    super::gameinput::shutdown();
     // Compiled host pipelines kept for the next run.
     larp_gpu::pipeline::save_pipeline_cache();
+    larp_gpu::dlss::nr::clean_exit(0);
+    larp_core::logging::shutdown();
     // SAFETY: ends this process, as the console ends a suspended title.
     unsafe { TerminateProcess(GetCurrentProcess(), 0) };
 }
@@ -375,5 +341,69 @@ pub(crate) fn module() -> HleModule {
             hle_export!(CreateWindowExW),
             hle_export!(CreateWindowExA),
         ],
+    }
+}
+
+// Adapted from rinsrevenge's #385. The real shutdown path terminates
+// the process, so only exercise it in a separately filtered test binary.
+#[cfg(test)]
+mod close_tests {
+    use super::*;
+    use std::process::{Command, Stdio};
+    use std::time::Instant;
+
+    const CHILD: &str = "VODKA_TEST_WINDOW_LOST";
+
+    #[test]
+    fn lost_window_suspends_once_and_has_a_deadline() {
+        let test = concat!(module_path!(), "::lost_window_suspends_once_and_has_a_deadline")
+            .split_once("::")
+            .unwrap()
+            .1;
+        if std::env::args().any(|arg| arg == test)
+            && let Ok(mode) = std::env::var(CHILD)
+        {
+            extern "system" fn suspend(_: u8, _: *mut c_void) {
+                eprintln!("entered suspend");
+                if std::env::var(CHILD).as_deref() == Ok("stall") {
+                    std::thread::sleep(SUSPEND_DEADLINE * 10);
+                }
+                eprintln!("returned from suspend");
+            }
+            assert!(matches!(mode.as_str(), "quick" | "stall"));
+            let mut id = 0;
+            assert_eq!(RegisterAppStateChangeNotification(Some(suspend), std::ptr::null_mut(), &mut id), 0);
+            window_gone();
+            window_gone();
+            std::thread::sleep(SUSPEND_DEADLINE * 4);
+            panic!("shutdown missed the deadline");
+        }
+
+        for mode in ["quick", "stall"] {
+            let start = Instant::now();
+            let mut child = Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", test, "--nocapture"])
+                .env(CHILD, mode)
+                .stdout(Stdio::null())
+                .stderr(Stdio::piped())
+                .spawn()
+                .unwrap();
+            while child.try_wait().unwrap().is_none() {
+                if start.elapsed() > SUSPEND_DEADLINE * 6 {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    panic!("window loss hung in {mode}");
+                }
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            let result = child.wait_with_output().unwrap();
+            assert!(result.status.success(), "{mode}: {result:?}");
+            if mode == "stall" {
+                assert!(start.elapsed() >= SUSPEND_DEADLINE, "shutdown cut short the suspend period");
+            }
+            let log = String::from_utf8_lossy(&result.stderr);
+            assert_eq!(log.matches("entered suspend").count(), 1, "{mode}: {log}");
+            assert_eq!(log.contains("returned from suspend"), mode == "quick", "{mode}: {log}");
+        }
     }
 }

@@ -54,7 +54,7 @@
 //! compare-and-exchange loop on the pool's globals and may run on any
 //! thread.
 
-use std::collections::VecDeque;
+use std::collections::{HashSet, VecDeque};
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering::{Acquire, Relaxed, Release}};
 
@@ -155,16 +155,54 @@ const COUNTS: usize = 6;
 static FRAME: [AtomicU64; COUNTS] = [const { AtomicU64::new(0) }; COUNTS];
 static MOST: AtomicU64 = AtomicU64::new(0);
 static EARLY_SAID: AtomicU64 = AtomicU64::new(0);
-/// Diagnostics: the slots in [`QUEUE`], by their record's address, for
-/// [`nulled`].
-#[cfg(feature = "diagnostics")]
-static WAITING: Mutex<Option<std::collections::HashSet<u64>>> = Mutex::new(None);
+/// Adapted from lemonteaau's iceboerg00/larp-amd#209 via vodka-rdna
+/// 1d86ea3. A Radeon draw can still read the descriptor and its stride
+/// after the title has cleared the record. Keep a separate index because
+/// registration must precede that clear, before the slot enters QUEUE.
+#[derive(Default)]
+struct Holds {
+    slots: Mutex<HashSet<u64>>,
+    any: AtomicBool,
+}
 
-/// Diagnostics: whether the slot at `slot` (its record's address) waits
-/// here for its push.
-#[cfg(feature = "diagnostics")]
+impl Holds {
+    fn register(&self, slot: u64) {
+        let mut slots = self.slots.lock().unwrap_or_else(|e| e.into_inner());
+        if slots.insert(slot) && slots.len() == 1 {
+            self.any.store(true, Release);
+        }
+    }
+
+    fn contains(&self, slot: u64) -> bool {
+        self.any.load(Acquire)
+            && self.slots.lock().unwrap_or_else(|e| e.into_inner()).contains(&slot)
+    }
+
+    fn release(&self, ready: &[u64]) {
+        let mut slots = self.slots.lock().unwrap_or_else(|e| e.into_inner());
+        for slot in ready {
+            slots.remove(slot);
+        }
+        if slots.is_empty() {
+            self.any.store(false, Release);
+        }
+    }
+}
+
+static WAITING: std::sync::LazyLock<Holds> = std::sync::LazyLock::new(Holds::default);
+
+fn track_holds() -> bool {
+    cfg!(feature = "diagnostics") || crate::vendor::policy().radeon_descriptor_holds
+}
+
+/// The title pool detour owns the eventual return of every freed slot.
+pub(crate) fn active() -> bool {
+    PUSH.load(Relaxed) != 0
+}
+
+/// Whether the slot at `slot` (its record's address) waits here for its push.
 pub(crate) fn waits(slot: u64) -> bool {
-    WAITING.lock().unwrap_or_else(|e| e.into_inner()).as_ref().is_some_and(|w| w.contains(&slot))
+    WAITING.contains(slot)
 }
 
 /// The detour is placed: `push` is `desc_view_pool_free` as it was.
@@ -172,11 +210,11 @@ pub fn placed(push: usize) {
     PUSH.store(push, Relaxed);
 }
 
-/// The title freed the view slot at `slot` (its record's address), and the
-/// layer has been told: the record reads as no view from here on, and the
-/// slot goes back to the title's pool when no list in flight can name it
-/// (module comment). The slots that can go back now do.
-pub fn defer(slot: u64) {
+fn clear_record(slot: u64, holds: Option<&Holds>) {
+    // No holds lock spans a record write, a queue lock or a host call.
+    if let Some(holds) = holds {
+        holds.register(slot);
+    }
     // A write of the record, counted as the layer's writes are
     // (`crate::descriptor::writing`).
     {
@@ -186,9 +224,15 @@ pub fn defer(slot: u64) {
         // again; the push writes this word.
         unsafe { (slot as *mut u32).write_unaligned(0) };
     }
+}
+
+/// The title freed the view slot at `slot` (its record's address), and the
+/// layer has been told: the record reads as no view from here on, and the
+/// slot goes back to the title's pool when no list in flight can name it
+/// (module comment). The slots that can go back now do.
+pub fn defer(slot: u64) {
+    clear_record(slot, track_holds().then(|| &*WAITING));
     FRAME[DEFERRED].fetch_add(1, Relaxed);
-    #[cfg(feature = "diagnostics")]
-    WAITING.lock().unwrap_or_else(|e| e.into_inner()).get_or_insert_with(Default::default).insert(slot);
     let push = PUSH.load(Relaxed);
     let (ready, early, waited_frames) = {
         let mut q = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
@@ -206,42 +250,6 @@ pub fn defer(slot: u64) {
     };
     if push != 0 {
         finish_send(push, ready, early, waited_frames);
-    }
-}
-
-fn finish_send(push: usize, ready: Vec<u64>, early: u64, waited_frames: u64) {
-    if waited_frames > 0 {
-        FRAME[WAITED_FRAMES].fetch_add(waited_frames, Relaxed);
-    }
-    if early > 0 {
-        FRAME[EARLY].fetch_add(early, Relaxed);
-        if EARLY_SAID.swap(1, Relaxed) == 0 {
-            tracing::warn!(
-                "freed view slots: more than {LIMIT} wait to go back to the title's pool; the oldest go back before \
-                 their lists have finished (said once; counted in the periodic line)"
-            );
-        }
-    }
-    if ready.is_empty() {
-        return;
-    }
-    FRAME[PUSHED].fetch_add(ready.len() as u64, Relaxed);
-    #[cfg(feature = "diagnostics")]
-    if let Some(w) = WAITING.lock().unwrap_or_else(|e| e.into_inner()).as_mut() {
-        for &slot in &ready {
-            w.remove(&slot);
-        }
-    }
-    // SAFETY: `desc_view_pool_free(slot)` as it was, for a slot the title
-    // freed and nothing has taken since; a compare-and-exchange loop on the
-    // pool's list, on any thread.
-    let push: extern "system" fn(u64) -> u64 = unsafe { std::mem::transmute(push) };
-    for slot in ready {
-        // Before the push: once the pool has the slot, a view written there
-        // on another thread is made at once and must find no hold.
-        crate::texevents::slot_returning(slot);
-        crate::descriptor::view_slot_returning(slot);
-        push(slot);
     }
 }
 
@@ -271,6 +279,39 @@ pub(crate) fn send() {
     finish_send(push, ready, early, waited_frames);
 }
 
+fn finish_send(push: usize, ready: Vec<u64>, early: u64, waited_frames: u64) {
+    if waited_frames > 0 {
+        FRAME[WAITED_FRAMES].fetch_add(waited_frames, Relaxed);
+    }
+    if early > 0 {
+        FRAME[EARLY].fetch_add(early, Relaxed);
+        if EARLY_SAID.swap(1, Relaxed) == 0 {
+            tracing::warn!(
+                "freed view slots: more than {LIMIT} wait to go back to the title's pool; the oldest go back before \
+                 their lists have finished (said once; counted in the periodic line)"
+            );
+        }
+    }
+    if ready.is_empty() {
+        return;
+    }
+    FRAME[PUSHED].fetch_add(ready.len() as u64, Relaxed);
+    if track_holds() {
+        WAITING.release(&ready);
+    }
+    // SAFETY: `desc_view_pool_free(slot)` as it was, for a slot the title
+    // freed and nothing has taken since; a compare-and-exchange loop on the
+    // pool's list, on any thread.
+    let push: extern "system" fn(u64) -> u64 = unsafe { std::mem::transmute(push) };
+    for slot in ready {
+        // Before the push: once the pool has the slot, a view written there
+        // on another thread is made at once and must find no hold.
+        crate::texevents::slot_returning(slot);
+        crate::descriptor::view_slot_returning(slot);
+        push(slot);
+    }
+}
+
 /// Diagnostics: the host slot of the title slot at `handle` was made null;
 /// `buffer`: it held a buffer view. Counted if the slot waits here; of
 /// texture and other views, counted by `what` it showed (the texture's
@@ -280,9 +321,7 @@ pub(crate) fn send() {
 #[cfg_attr(not(feature = "diagnostics"), allow(unused_variables))]
 pub(crate) fn nulled(handle: u64, buffer: bool, what: impl FnOnce() -> String, how: impl FnOnce() -> String) -> Option<String> {
     #[cfg(feature = "diagnostics")]
-    if PUSH.load(Relaxed) != 0
-        && WAITING.lock().unwrap_or_else(|e| e.into_inner()).as_ref().is_some_and(|w| w.contains(&handle))
-    {
+    if PUSH.load(Relaxed) != 0 && waits(handle) {
         FRAME[NULLED_WAITING + usize::from(buffer)].fetch_add(1, Relaxed);
         if !buffer {
             let what = what();
@@ -368,6 +407,68 @@ pub(crate) fn line(frames: f64) {
 mod tests {
     use super::*;
 
+    #[test]
+    fn cleared_record_stays_held_on_another_thread_until_the_return() {
+        let holds = Holds::default();
+        let mut words = [1_u32; 8];
+        let slot = words.as_mut_ptr() as u64;
+        let ready = std::sync::Barrier::new(2);
+        std::thread::scope(|scope| {
+            scope.spawn(|| {
+                ready.wait();
+                assert_eq!(crate::descriptor::read_record::<3>(slot), [0, 1, 1]);
+                assert!(holds.contains(slot));
+            });
+            clear_record(slot, Some(&holds));
+            ready.wait();
+        });
+        holds.release(&[slot]);
+        assert!(!holds.contains(slot));
+        assert_eq!(words[0], 0);
+    }
+
+    #[test]
+    fn forced_return_releases_only_the_oldest_held_slot() {
+        let holds = Holds::default();
+        let mut queue = Queue::new();
+        for slot in 1..=LIMIT as u64 + 1 {
+            queue.push(slot, 1);
+        }
+        holds.register(1);
+        holds.register(2);
+        let (ready, early, _) = queue.take_ready(1, 0, 0);
+        assert_eq!(early, 1);
+        assert_eq!(ready, [1]);
+        holds.release(&ready);
+        assert!(!holds.contains(1));
+        assert!(holds.contains(2));
+    }
+
+    #[test]
+    fn held_views_survive_the_frame_and_submission_gates_until_reuse() {
+        let holds = Holds::default();
+        let mut queue = Queue::new();
+        for (slot, frame) in [(32, 1), (64, 2)] {
+            holds.register(slot);
+            assert!(holds.contains(slot));
+            queue.push(slot, frame);
+        }
+        assert!(queue.take_ready(FRAMES, 9, 9).0.is_empty());
+        assert!(queue.take_ready(FRAMES + 1, 10, 9).0.is_empty());
+        assert!(holds.contains(32));
+        let ready = queue.take_ready(FRAMES + 1, 11, 10).0;
+        assert_eq!(ready, [32]);
+        holds.release(&ready);
+        assert!(!holds.contains(32));
+        assert!(holds.contains(64));
+        holds.register(32);
+        holds.release(&queue.take_ready(FRAMES + 2, 11, 11).0);
+        assert!(!holds.contains(64));
+        assert!(holds.contains(32));
+        holds.release(&[32]);
+        assert!(!holds.contains(32));
+    }
+
     fn ref_take_ready(
         q: &mut VecDeque<Waiting>,
         frame: u64,
@@ -411,6 +512,20 @@ mod tests {
         let mut started = 1u64;
         let mut finished = 0u64;
 
+        let check_invariant = |q: &Queue, r: &VecDeque<Waiting>| {
+            assert_eq!(q.entries.len(), r.len());
+            assert!(q.stamped <= q.entries.len());
+            for (i, (a, b)) in q.entries.iter().zip(r.iter()).enumerate() {
+                assert_eq!((a.slot, a.frame, a.stamp), (b.slot, b.frame, b.stamp));
+                if i < q.stamped {
+                    assert_ne!(a.stamp, 0, "prefix index {i} must be stamped");
+                } else {
+                    assert_eq!(a.stamp, 0, "suffix index {i} must be unstamped");
+                }
+            }
+        };
+
+        // Steady-state frames with staggered submissions & finishes.
         for step in 0..400u64 {
             if step % 20 == 0 {
                 frame += 1;
@@ -428,15 +543,96 @@ mod tests {
                 let got = fast.take_ready(frame, started, finished);
                 let exp = ref_take_ready(&mut reference, frame, started, finished);
                 assert_eq!(got, exp);
-                assert_eq!(fast.entries.len(), reference.len());
-                assert!(fast.stamped <= fast.entries.len());
+                check_invariant(&fast, &reference);
             }
         }
+
+        // Drain everything.
         frame += FRAMES + 1;
         started += 1;
         finished = started;
-        assert_eq!(fast.take_ready(frame, started, finished), ref_take_ready(&mut reference, frame, started, finished));
+        let got = fast.take_ready(frame, started, finished);
+        let exp = ref_take_ready(&mut reference, frame, started, finished);
+        assert_eq!(got, exp);
         assert!(fast.entries.is_empty());
         assert_eq!(fast.stamped, 0);
+
+        // Exceed LIMIT while stamped == 0 (all unstamped -> early eviction must not underflow stamped).
+        for _ in 0..=LIMIT + 10 {
+            slot += 0x20;
+            fast.push(slot, frame);
+            reference.push_back(Waiting { slot, frame, stamp: 0 });
+        }
+        let got = fast.take_ready(frame, started, finished);
+        let exp = ref_take_ready(&mut reference, frame, started, finished);
+        assert_eq!(got, exp);
+        assert_eq!(got.1, 11);
+        assert_eq!(fast.stamped, 0);
+        check_invariant(&fast, &reference);
+
+        // Exceed LIMIT with a mix of stamped (unfinished) and unstamped entries.
+        frame += FRAMES;
+        started += 10;
+        let got = fast.take_ready(frame, started, finished);
+        let exp = ref_take_ready(&mut reference, frame, started, finished);
+        assert_eq!(got, exp);
+        assert_eq!(fast.stamped, LIMIT);
+        for _ in 0..5 {
+            slot += 0x20;
+            fast.push(slot, frame);
+            reference.push_back(Waiting { slot, frame, stamp: 0 });
+        }
+        let got = fast.take_ready(frame, started, finished);
+        let exp = ref_take_ready(&mut reference, frame, started, finished);
+        assert_eq!(got, exp);
+        assert_eq!(got.1, 5);
+        assert_eq!(fast.stamped, LIMIT - 5);
+        check_invariant(&fast, &reference);
+    }
+
+    #[test]
+    #[ignore = "benchmark"]
+    fn benchmark_slotfree_cursor_vs_full_scan() {
+        use std::time::Instant;
+
+        // Driven run: ~2,800 frees/frame x 3+ frames queued (~8,400 entries, first 2,800 stamped waiting on GPU finish).
+        let mut fast = Queue::new();
+        let mut old: VecDeque<Waiting> = VecDeque::new();
+        for f in 1..=4u64 {
+            for i in 0..2_800u64 {
+                let s = (f << 20) + i * 32;
+                fast.push(s, f);
+                old.push_back(Waiting { slot: s, frame: f, stamp: 0 });
+            }
+        }
+        // Frame 4: frame-1 entries get stamped with stamp=10 (still in flight, finished=9).
+        let _ = fast.take_ready(4, 10, 9);
+        let _ = ref_take_ready(&mut old, 4, 10, 9);
+
+        let defers = 2_800u64;
+        let t0 = Instant::now();
+        for i in 0..defers {
+            let s = (5u64 << 20) + i * 32;
+            old.push_back(Waiting { slot: s, frame: 4, stamp: 0 });
+            let (ready, _, _) = ref_take_ready(&mut old, 4, 10, 9);
+            std::hint::black_box(ready);
+        }
+        let old_dt = t0.elapsed();
+
+        let t1 = Instant::now();
+        for i in 0..defers {
+            let s = (5u64 << 20) + i * 32;
+            fast.push(s, 4);
+            let (ready, _, _) = fast.take_ready(4, 10, 9);
+            std::hint::black_box(ready);
+        }
+        let new_dt = t1.elapsed();
+
+        eprintln!(
+            "{defers} defers in one frame (2,800 stamped + 8,400 queued): old(O(N^2) rescan)={:.3} ms -> new(O(1) cursor)={:.3} ms, speedup={:.1}x",
+            old_dt.as_secs_f64() * 1e3,
+            new_dt.as_secs_f64() * 1e3,
+            old_dt.as_secs_f64() / new_dt.as_secs_f64(),
+        );
     }
 }

@@ -10,12 +10,11 @@
 //! it passes is the constant 0, 0, 1, 1) whatever its size, and the
 //! console's display lays them over each other.
 //!
-//! Here the window's back buffer is the screen: every plane is drawn over
-//! all of it, stretched if it is of another size, in the order the title
-//! gives them, the first as it is and each later one blended over what is
-//! there by its alpha. The blend takes the plane's colours as already
-//! weighted by its alpha (one, one minus alpha): that is what blending
-//! interface elements into a cleared target leaves in it.
+//! The window's back buffer has the first plane's resolution. Later planes
+//! are sampled over the full buffer and blended in the order the title
+//! gives them, so a 4K interface scales to a 1080p scene. The interface is
+//! premultiplied by its alpha when drawn into its cleared target, so the
+//! composition uses blend factors one and one minus source alpha.
 //!
 //! Not read in the title: the blend its own one-plane path uses for the
 //! same picture, and the order under an HDR output mode, where `frame_end`
@@ -35,6 +34,15 @@ cbuffer Params : register(b0) {
     float exposure_mul;
     float paper_white_nits;
     uint flags;
+    uint filter_id;
+    float rs_sharpen;
+    float rs_black;
+    float rs_contrast;
+    float rs_vibrance;
+    float rs_temp;
+    float rs_gamma;
+    float rs_bloom;
+    uint rs_active;
 };
 struct Corner {
     float4 at : SV_Position;
@@ -57,20 +65,124 @@ float3 linear_to_pq(float3 nits) {
     float3 p = pow(y, 0.1593017578125);
     return pow((0.8359375 + 18.8515625 * p) / (1.0 + 18.6875 * p), 78.84375);
 }
+float3 adjust_vibrance(float3 c, float amount) {
+    float luma = dot(c, float3(0.2126, 0.7152, 0.0722));
+    float mx = max(c.r, max(c.g, c.b));
+    float mn = min(c.r, min(c.g, c.b));
+    float sat = mx - mn;
+    float boost = amount * (1.0 - saturate(sat));
+    return saturate(lerp(luma.xxx, c, 1.0 + boost));
+}
+float3 s_curve(float3 c, float strength) {
+    float3 sc = c * c * (3.0 - 2.0 * c);
+    return saturate(lerp(c, sc, strength));
+}
+float3 apply_filter(float3 c, uint id) {
+    c = saturate(c);
+    if (id == 1u) {
+        c = s_curve(c, 0.18);
+        c = adjust_vibrance(c, 0.14);
+        return saturate(c * float3(1.01, 1.00, 1.01) - 0.008);
+    }
+    if (id == 2u) {
+        c = s_curve(c, 0.14);
+        c = adjust_vibrance(c, 0.34);
+        float luma = dot(c, float3(0.2126, 0.7152, 0.0722));
+        return saturate(lerp(luma.xxx, c, 1.08));
+    }
+    if (id == 3u) {
+        c = s_curve(c, 0.28);
+        float luma = dot(c, float3(0.2126, 0.7152, 0.0722));
+        c *= lerp(float3(0.95, 1.01, 1.05), float3(1.05, 1.01, 0.94), smoothstep(0.15, 0.85, luma));
+        return saturate(adjust_vibrance(c, 0.10));
+    }
+    if (id == 4u) {
+        c = s_curve(c, 0.16);
+        c *= float3(1.05, 1.01, 0.94);
+        return saturate(adjust_vibrance(c, 0.20));
+    }
+    if (id == 5u) {
+        c = s_curve(c, 0.20);
+        c *= float3(0.96, 1.00, 1.05);
+        return saturate(adjust_vibrance(c, 0.12));
+    }
+    if (id == 6u) {
+        c = s_curve(c, 0.36);
+        float luma = dot(c, float3(0.2126, 0.7152, 0.0722));
+        c = lerp(luma.xxx, c, 0.28);
+        return saturate(c * float3(0.97, 0.99, 1.04));
+    }
+    if (id == 7u) {
+        c = saturate((c - 0.018) / (1.0 - 0.018));
+        c = pow(max(c, 0.0), 1.06);
+        c = s_curve(c, 0.24);
+        float luma = dot(c, float3(0.2126, 0.7152, 0.0722));
+        float3 cool_bal = lerp(float3(0.975, 0.992, 1.040), float3(0.992, 0.998, 1.018), smoothstep(0.20, 0.90, luma));
+        c = saturate(c * cool_bal);
+        float green_dom = saturate(c.g - max(c.r, c.b));
+        c.r = saturate(c.r - green_dom * 0.08);
+        c.g = saturate(c.g - green_dom * 0.03);
+        c.b = saturate(c.b + green_dom * 0.04);
+        return saturate(adjust_vibrance(c, 0.16));
+    }
+    return c;
+}
+float3 apply_reshade_sliders(float3 c) {
+    c = saturate(c);
+    if (rs_black > 1e-4) {
+        c = saturate((c - rs_black) / max(1.0 - rs_black, 1e-4));
+    }
+    if (abs(rs_gamma - 1.0) > 1e-4) {
+        c = pow(max(c, 0.0), rs_gamma);
+    }
+    if (abs(rs_contrast) > 1e-4) {
+        if (rs_contrast > 0.0) {
+            c = s_curve(c, rs_contrast);
+        } else {
+            c = saturate(lerp(c, float3(0.5, 0.5, 0.5), -rs_contrast * 0.5));
+        }
+    }
+    if (abs(rs_temp) > 1e-4) {
+        float3 bal = float3(1.0 + rs_temp * 0.25, 1.0 + rs_temp * 0.04, 1.0 - rs_temp * 0.28);
+        c = saturate(c * bal);
+    }
+    if (abs(rs_vibrance) > 1e-4) {
+        c = adjust_vibrance(c, rs_vibrance);
+    }
+    return saturate(c);
+}
+void sample_neighborhood(float3 raw_center, float2 uv, out float detail, out float3 glow) {
+    uint w, h;
+    plane.GetDimensions(w, h);
+    float2 px = 1.0 / max(float2(w, h), float2(1.0, 1.0));
+    float3 n = plane.Sample(stretch, uv + float2(0.0, -px.y)).rgb;
+    float3 s = plane.Sample(stretch, uv + float2(0.0,  px.y)).rgb;
+    float3 e = plane.Sample(stretch, uv + float2( px.x, 0.0)).rgb;
+    float3 west = plane.Sample(stretch, uv + float2(-px.x, 0.0)).rgb;
+    float3 blur = 0.25 * (n + s + e + west);
+    float luma_c = dot(raw_center, float3(0.2126, 0.7152, 0.0722));
+    float luma_b = dot(blur, float3(0.2126, 0.7152, 0.0722));
+    float strength = ((filter_id == 7u) ? 0.38 : 0.0) + rs_sharpen * 0.65;
+    detail = clamp(luma_c - luma_b, -0.065, 0.065) * strength;
+    glow = max(blur - 0.72, 0.0) * (rs_bloom * 0.85);
+}
 float4 texel(Corner c) : SV_Target {
     float4 col = plane.Sample(stretch, c.uv);
-    // flags & 2: SDR UI plane over HDR10 PQ back buffer
+    // flags & 2: SDR UI plane over HDR10 PQ back buffer (un-premultiply before sRGB->PQ, then re-premultiply)
     if ((flags & 2u) != 0u) {
-        float3 lin709 = pow(saturate(col.rgb), 2.2);
+        float alpha = saturate(col.a);
+        float3 straight = col.rgb / max(alpha, 1e-4);
+        float3 lin709 = pow(saturate(straight), 2.2);
         float3 lin2020 = float3(
             0.6274039 * lin709.r + 0.3292830 * lin709.g + 0.0433131 * lin709.b,
             0.0690973 * lin709.r + 0.9195404 * lin709.g + 0.0113623 * lin709.b,
             0.0163914 * lin709.r + 0.0880133 * lin709.g + 0.8955953 * lin709.b
         );
-        col.rgb = linear_to_pq(lin2020 * paper_white_nits);
+        col.rgb = linear_to_pq(lin2020 * paper_white_nits) * alpha;
+        col.a = alpha;
         return col;
     }
-    if (exposure_mul != 1.0) {
+    if (abs(exposure_mul - 1.0) > 1e-4) {
         if ((flags & 1u) != 0u) {
             col.rgb = linear_to_pq(pq_to_linear(col.rgb) * exposure_mul);
         } else {
@@ -78,39 +190,109 @@ float4 texel(Corner c) : SV_Target {
             col.rgb = pow(saturate(lin), 1.0 / 2.2);
         }
     }
+    if (rs_active != 0u) {
+        float detail = 0.0;
+        float3 glow = float3(0.0, 0.0, 0.0);
+        if (filter_id == 7u || rs_sharpen > 1e-4 || rs_bloom > 1e-4) {
+            sample_neighborhood(col.rgb, c.uv, detail, glow);
+        }
+        if ((flags & 1u) != 0u) {
+            float3 nits = pq_to_linear(col.rgb);
+            float scale = max(paper_white_nits * 2.0, 200.0);
+            float3 norm = saturate(nits / scale);
+            float3 sdr = saturate(pow(norm, 1.0 / 2.2) + detail.xxx + glow);
+            if (filter_id != 0u) {
+                sdr = apply_filter(sdr, filter_id);
+            }
+            sdr = apply_reshade_sliders(sdr);
+            col.rgb = linear_to_pq(pow(sdr, 2.2) * scale + max(nits - scale, 0.0));
+        } else {
+            float3 sdr = saturate(col.rgb + detail.xxx + glow);
+            if (filter_id != 0u) {
+                sdr = apply_filter(sdr, filter_id);
+            }
+            col.rgb = apply_reshade_sliders(sdr);
+        }
+    }
     return col;
 }
 "#;
 
-/// Live exposure offset in EV (`LARP_EXPOSURE`, -2.0 to +2.0, 0.0 = off), stored as f32 bits.
 static EXPOSURE_EV: AtomicU32 = AtomicU32::new(0);
+static COLOR_FILTER: AtomicU32 = AtomicU32::new(0);
+/// Master switch defaults to OFF (0) for zero overhead unless explicitly enabled.
+static RESHADE_MASTER: AtomicU32 = AtomicU32::new(0);
+static RS_SHARPEN: AtomicU32 = AtomicU32::new(0);
+static RS_BLACK: AtomicU32 = AtomicU32::new(0);
+static RS_CONTRAST: AtomicU32 = AtomicU32::new(0);
+static RS_VIBRANCE: AtomicU32 = AtomicU32::new(0);
+static RS_TEMP: AtomicU32 = AtomicU32::new(0);
+static RS_GAMMA: AtomicU32 = AtomicU32::new(0x3F80_0000);
+static RS_BLOOM: AtomicU32 = AtomicU32::new(0);
 
-/// Sets the live exposure offset in EV (clamped to `-2.0..=2.0`, 0.0 = off).
+fn store_f32(slot: &AtomicU32, v: f64, lo: f32, hi: f32, fallback: f32) {
+    let clamped = if v.is_finite() { (v as f32).clamp(lo, hi) } else { fallback };
+    slot.store(clamped.to_bits(), Ordering::Relaxed);
+}
+
+fn load_f32(slot: &AtomicU32) -> f32 {
+    f32::from_bits(slot.load(Ordering::Relaxed))
+}
+
 pub fn ask_exposure(ev: f64) {
-    let clamped = if ev.is_finite() { (ev as f32).clamp(-2.0, 2.0) } else { 0.0 };
-    EXPOSURE_EV.store(clamped.to_bits(), Ordering::Relaxed);
+    store_f32(&EXPOSURE_EV, ev, -2.0, 2.0, 0.0);
 }
-
-/// Current exposure offset in EV.
 pub fn exposure_ev() -> f32 {
-    f32::from_bits(EXPOSURE_EV.load(Ordering::Relaxed))
+    load_f32(&EXPOSURE_EV)
 }
-
-/// Whether a non-zero exposure offset is currently active.
-pub(crate) fn exposure_active() -> bool {
-    exposure_ev().abs() > 1e-4
+pub fn ask_color_filter(preset: u32) {
+    COLOR_FILTER.store(preset.min(7), Ordering::Relaxed);
 }
-
-/// Status string for the F10 settings menu.
-pub fn exposure_status() -> String {
-    let ev = exposure_ev();
-    if ev.abs() <= 1e-4 {
-        String::new()
-    } else {
-        let sign_ev = format!("{ev:+.2}");
-        let mul = format!("{:.2}", ev.exp2());
-        larp_core::i18n::format("status.exposure_active", &[&sign_ev, &mul])
+pub fn color_filter() -> u32 {
+    COLOR_FILTER.load(Ordering::Relaxed)
+}
+pub fn color_filter_status() -> String {
+    match color_filter() {
+        1 => "active: natural".to_owned(),
+        2 => "active: vibrant".to_owned(),
+        3 => "active: cinematic".to_owned(),
+        4 => "active: warm".to_owned(),
+        5 => "active: cool".to_owned(),
+        6 => "active: noir".to_owned(),
+        7 => "active: photoreal".to_owned(),
+        _ => String::new(),
     }
+}
+pub fn ask_reshade_master(on: bool) {
+    RESHADE_MASTER.store(u32::from(on), Ordering::Relaxed);
+}
+pub fn reshade_master() -> bool {
+    RESHADE_MASTER.load(Ordering::Relaxed) != 0
+}
+pub fn ask_reshade_sharpen(v: f64) { store_f32(&RS_SHARPEN, v, 0.0, 1.0, 0.0); }
+pub fn ask_reshade_black(v: f64) { store_f32(&RS_BLACK, v, 0.0, 0.05, 0.0); }
+pub fn ask_reshade_contrast(v: f64) { store_f32(&RS_CONTRAST, v, -0.2, 0.4, 0.0); }
+pub fn ask_reshade_vibrance(v: f64) { store_f32(&RS_VIBRANCE, v, -0.2, 0.5, 0.0); }
+pub fn ask_reshade_temp(v: f64) { store_f32(&RS_TEMP, v, -0.2, 0.2, 0.0); }
+pub fn ask_reshade_gamma(v: f64) { store_f32(&RS_GAMMA, v, 0.90, 1.15, 1.0); }
+pub fn ask_reshade_bloom(v: f64) { store_f32(&RS_BLOOM, v, 0.0, 0.5, 0.0); }
+
+fn reshade_any_effect() -> bool {
+    if !reshade_master() {
+        return false;
+    }
+    color_filter() != 0
+        || load_f32(&RS_SHARPEN) > 1e-4
+        || load_f32(&RS_BLACK) > 1e-4
+        || load_f32(&RS_CONTRAST).abs() > 1e-4
+        || load_f32(&RS_VIBRANCE).abs() > 1e-4
+        || load_f32(&RS_TEMP).abs() > 1e-4
+        || (load_f32(&RS_GAMMA) - 1.0).abs() > 1e-4
+        || load_f32(&RS_BLOOM) > 1e-4
+}
+
+pub(crate) fn exposure_active() -> bool {
+    exposure_ev().abs() > 1e-4 || reshade_any_effect()
 }
 
 /// Views of planes, in a heap of ours used as a ring: a view lasts until
@@ -171,7 +353,7 @@ impl Pass {
                     Constants: D3D12_ROOT_CONSTANTS {
                         ShaderRegister: 0,
                         RegisterSpace: 0,
-                        Num32BitValues: 3,
+                        Num32BitValues: 12,
                     },
                 },
                 ShaderVisibility: D3D12_SHADER_VISIBILITY_PIXEL,
@@ -292,71 +474,10 @@ impl Pass {
 /// what `back` holds (`blend`) or in place of it. The draw sets the list's
 /// descriptor heap, root signature, pipeline, target, viewport, scissor
 /// and topology and puts none of them back. False if nothing was drawn.
-/// Computes an aspect-preserving viewport inside `buf` (`[buf_w, buf_h]`) for a window
-/// client size `win` (`[win_w, win_h]`) so DWM's stretch onto 16:10 (`1920x1200`),
-/// 21:9 (`3440x1440`), or 32:9 (`5120x1440`) monitors produces unstretched square pixels
-/// with black letterbox/pillarbox bars (Issue #22). Returns `None` when the aspect ratio
-/// already matches within 1% (all 16:9 monitors) or when `LARP_STRETCH=1` is set.
-fn aspect_viewport_for(buf: [u32; 2], win: [u32; 2]) -> Option<D3D12_VIEWPORT> {
-    if buf[0] == 0 || buf[1] == 0 || win[0] == 0 || win[1] == 0 {
-        return None;
-    }
-    let buf_ar = buf[0] as f32 / buf[1] as f32;
-    let win_ar = win[0] as f32 / win[1] as f32;
-    if (win_ar - buf_ar).abs() / buf_ar < 0.01 {
-        return None;
-    }
-    let (bw, bh) = (buf[0] as f32, buf[1] as f32);
-    let (x, y, w, h) = if win_ar < buf_ar {
-        // Taller monitor (e.g. 1920x1200 16:10): letterbox top & bottom.
-        let h = bh * (win_ar / buf_ar);
-        (0.0, (bh - h) * 0.5, bw, h)
-    } else {
-        // Wider monitor (e.g. 3440x1440 21:9, 5120x1440 32:9): pillarbox left & right.
-        let w = bw * (buf_ar / win_ar);
-        ((bw - w) * 0.5, 0.0, w, bh)
-    };
-    Some(D3D12_VIEWPORT {
-        TopLeftX: x,
-        TopLeftY: y,
-        Width: w,
-        Height: h,
-        MinDepth: 0.0,
-        MaxDepth: 1.0,
-    })
-}
-
-pub(crate) fn aspect_viewport(buf: [u32; 2]) -> Option<D3D12_VIEWPORT> {
-    static STRETCH: OnceLock<bool> = OnceLock::new();
-    if *STRETCH.get_or_init(|| std::env::var("LARP_STRETCH").is_ok_and(|v| v.trim() == "1")) {
-        return None;
-    }
-    let win = crate::host::shown_client_size()?;
-    aspect_viewport_for(buf, win)
-}
-
 pub(crate) fn record(
     host: &crate::host::Host,
     list: &ID3D12GraphicsCommandList,
     back: &ID3D12Resource,
-    size: [u32; 2],
-    format: DXGI_FORMAT,
-    plane: &ID3D12Resource,
-    viewed: DXGI_FORMAT,
-    blend: bool,
-) -> bool {
-    let target = host.rtv(0, Some(back), None);
-    record_to(host, list, target, size, format, plane, viewed, blend)
-}
-
-/// As [`record`], into a render target view the caller made of the back
-/// buffer: for a list of another thread's (AMD's swap chain's present
-/// callback, `crate::fsrfg`), which must not share the host's views.
-#[allow(clippy::too_many_arguments)]
-pub(crate) fn record_to(
-    host: &crate::host::Host,
-    list: &ID3D12GraphicsCommandList,
-    target: D3D12_CPU_DESCRIPTOR_HANDLE,
     size: [u32; 2],
     format: DXGI_FORMAT,
     plane: &ID3D12Resource,
@@ -376,6 +497,7 @@ pub(crate) fn record_to(
     };
     let cpu = D3D12_CPU_DESCRIPTOR_HANDLE { ptr: pass.cpu + (slot * pass.step) as usize };
     let gpu = D3D12_GPU_DESCRIPTOR_HANDLE { ptr: pass.gpu + u64::from(slot * pass.step) };
+    let target = host.rtv(0, Some(back), None);
     // SAFETY: an open list; a slot of our heap; live resources and objects
     // (the pass's own live as long as the process).
     unsafe {
@@ -386,53 +508,37 @@ pub(crate) fn record_to(
         list.SetPipelineState(&pipeline);
         list.SetGraphicsRootDescriptorTable(0, gpu);
         let hdr = crate::hdr::hdr_active();
-        let exposure_mul = if blend { 1.0f32 } else { exposure_ev().exp2() };
-        let paper_white = crate::hdr::paper_white();
-        let flags: u32 = if hdr && blend {
-            2
-        } else if hdr {
-            1
-        } else {
-            0
-        };
-        let constants = [exposure_mul.to_bits(), paper_white.to_bits(), flags];
+        let flags: u32 = if hdr && blend { 2 } else if hdr { 1 } else { 0 };
+        let exposure_mul = if !blend { 2.0_f32.powf(exposure_ev()) } else { 1.0_f32 };
+        let rs_active = u32::from(!blend && reshade_any_effect());
+        let filter_id = if rs_active != 0 { color_filter() } else { 0u32 };
+        let constants = [
+            exposure_mul.to_bits(),
+            crate::hdr::paper_white().to_bits(),
+            flags,
+            filter_id,
+            load_f32(&RS_SHARPEN).to_bits(),
+            load_f32(&RS_BLACK).to_bits(),
+            load_f32(&RS_CONTRAST).to_bits(),
+            load_f32(&RS_VIBRANCE).to_bits(),
+            load_f32(&RS_TEMP).to_bits(),
+            load_f32(&RS_GAMMA).to_bits(),
+            load_f32(&RS_BLOOM).to_bits(),
+            rs_active,
+        ];
         list.SetGraphicsRoot32BitConstants(1, constants.len() as u32, constants.as_ptr().cast(), 0);
-        let vp = aspect_viewport(size).unwrap_or(D3D12_VIEWPORT {
+        list.OMSetRenderTargets(1, Some(&target), false, None);
+        list.RSSetViewports(&[D3D12_VIEWPORT {
             TopLeftX: 0.0,
             TopLeftY: 0.0,
             Width: size[0] as f32,
             Height: size[1] as f32,
             MinDepth: 0.0,
             MaxDepth: 1.0,
-        });
-        if !blend && aspect_viewport(size).is_some() {
-            list.ClearRenderTargetView(target, &[0.0, 0.0, 0.0, 1.0], None);
-        }
-        list.OMSetRenderTargets(1, Some(&target), false, None);
-        list.RSSetViewports(&[vp]);
+        }]);
         list.RSSetScissorRects(&[RECT { left: 0, top: 0, right: size[0] as i32, bottom: size[1] as i32 }]);
         list.IASetPrimitiveTopology(windows::Win32::Graphics::Direct3D::D3D_PRIMITIVE_TOPOLOGY(4));
         list.DrawInstanced(3, 1, 0, 0);
     }
     true
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn aspect_viewport_matches_16_9_and_letterboxes_16_10_and_21_9() {
-        assert!(aspect_viewport_for([3840, 2160], [1920, 1080]).is_none());
-        assert!(aspect_viewport_for([3840, 2160], [2560, 1440]).is_none());
-        // 1920x1200 (16:10): letterboxed vertically so displayed image is 1920x1080
-        let vp = aspect_viewport_for([3840, 2160], [1920, 1200]).unwrap();
-        assert_eq!(vp.TopLeftX, 0.0);
-        assert!((vp.Height - 1944.0).abs() < 0.5);
-        assert!((vp.TopLeftY - 108.0).abs() < 0.5);
-        // 3440x1440 (21:9): pillarboxed horizontally so displayed image is 2560x1440
-        let uw = aspect_viewport_for([3840, 2160], [3440, 1440]).unwrap();
-        assert_eq!(uw.TopLeftY, 0.0);
-        assert!((uw.Width - 2857.67).abs() < 1.0);
-    }
 }

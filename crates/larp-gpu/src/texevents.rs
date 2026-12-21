@@ -93,9 +93,9 @@
 //! held and installed under the lock afterwards, what was decided before
 //! decided again there ([`upload_then`]).
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, VecDeque};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, Condvar, Mutex, OnceLock};
 
 use windows::Win32::Graphics::Direct3D12::*;
 
@@ -437,6 +437,8 @@ pub(crate) struct Hosted {
     kind: usize,
     /// It has had a drain: it is in the shader-read state.
     ready: AtomicBool,
+    /// A loaded handle is visible, but its detile has not queued the first copy yet.
+    unlanded: AtomicBool,
     /// The submission whose lists its first drain's copy went ahead of (0:
     /// not drained yet): a list of a submission before it may run before
     /// the copy ([`hold`]).
@@ -452,14 +454,25 @@ pub(crate) struct Hosted {
     left: AtomicBool,
     /// The registry's entries that hold it.
     entries: std::sync::atomic::AtomicU32,
+    /// A texture made early, ahead of the drain (`crate::mips`), until
+    /// `made` takes it: locked while it is made, so a drain that asks for
+    /// the texture meanwhile waits for that making, not makes another
+    /// ([`Hosted::make_early`], [`Hosted::texture`]).
+    early: Early<(ID3D12Resource, u64)>,
+    /// Where making it early stands, for [`UNDRAINED`].
+    early_state: EarlyTrack,
     /// The state each drain leaves it in, where every slot showing it reads
     /// it: the shader-read state ([`SHADER_READ`]); with a copy source too
     /// for a loaded handle's texture ([`Hosted::for_loaded`]).
     rest: D3D12_RESOURCE_STATES,
-    /// Diagnostics: the first title level from which every level's bytes
-    /// were there at its last read that went into a copy
-    /// (`crate::texlevels::NEVER_READ`, `NONE_THERE`), for `crate::texlevels`.
-    #[cfg(feature = "diagnostics")]
+    /// The heap of the layer's pools its texture was placed in
+    /// (`crate::texheap::heap_of`), once made; 0: none of them (a heap of
+    /// its own, or not made yet). (LarpCity PR #5691.)
+    heap: AtomicU64,
+    /// The first title level from which every level's bytes were there at
+    /// its last read that went into a copy (`NEVER_READ`,
+    /// `NONE_THERE`): its views start there (`LARP_FILLED_LEVELS`, [`find`]);
+    /// for `crate::texlevels` too.
     present: std::sync::atomic::AtomicU32,
 }
 // SAFETY: D3D12 resources are free-threaded.
@@ -489,6 +502,146 @@ static RETIRED: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
 /// (must be 0).
 static MADE_BY: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
 static NOT_MADE: AtomicU64 = AtomicU64::new(0);
+
+/// A thing made early, ahead of the one that needs it
+/// ([`Hosted::make_early`]): that one takes it ([`Early::close`]), waiting
+/// for one being made, and from then on none is made early. A making
+/// early that fails is not kept.
+pub(crate) struct Early<T>(Mutex<EarlyState<T>>);
+
+enum EarlyState<T> {
+    /// None yet; one may be made.
+    Open,
+    /// Made, for the one that needs it to take.
+    Made(T),
+    /// Taken, or none taken: none is made early.
+    Closed,
+}
+
+impl<T> Early<T> {
+    pub(crate) fn new() -> Self {
+        Early(Mutex::new(EarlyState::Open))
+    }
+
+    /// Makes it with `make`, unless it was made or closed. A `None` from
+    /// `make` is not kept: it may be made again.
+    pub(crate) fn make(&self, make: impl FnOnce() -> Option<T>) -> MadeEarly {
+        // (Held while it is made: a `close` meanwhile waits for it.)
+        let mut state = lock(&self.0);
+        if !matches!(*state, EarlyState::Open) {
+            return MadeEarly::Already;
+        }
+        match make() {
+            Some(made) => {
+                *state = EarlyState::Made(made);
+                MadeEarly::Made
+            }
+            None => MadeEarly::NotMade,
+        }
+    }
+
+    /// The one made early, if any (waiting for one being made); none is
+    /// made early from now on.
+    pub(crate) fn close(&self) -> Option<T> {
+        match std::mem::replace(&mut *lock(&self.0), EarlyState::Closed) {
+            EarlyState::Made(made) => Some(made),
+            _ => None,
+        }
+    }
+}
+
+/// What [`Hosted::make_early`] did.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) enum MadeEarly {
+    /// Made it.
+    Made,
+    /// The host had no memory for it (not kept: the drain asks again).
+    NotMade,
+    /// It was made, or a drain is making it, already.
+    Already,
+}
+
+/// Things made early and not drained yet: now, and the most since the
+/// start.
+#[derive(Default)]
+pub(crate) struct Undrained {
+    now: AtomicU64,
+    most: AtomicU64,
+}
+
+impl Undrained {
+    pub(crate) const fn new() -> Self {
+        Undrained { now: AtomicU64::new(0), most: AtomicU64::new(0) }
+    }
+
+    /// Now, and the most since the start.
+    pub(crate) fn get(&self) -> (u64, u64) {
+        (self.now.load(Relaxed), self.most.load(Relaxed))
+    }
+}
+
+/// Textures made early and not drained yet (`crate::mips` holds making
+/// early back past a limit).
+static UNDRAINED: Undrained = Undrained::new();
+
+/// [`UNDRAINED`]'s now and most.
+pub(crate) fn early_undrained() -> (u64, u64) {
+    UNDRAINED.get()
+}
+
+/// Where making one thing early stands, for an [`Undrained`]: not given
+/// (0), given to be made early, made early and not drained yet, and dealt
+/// with.
+#[derive(Default)]
+pub(crate) struct EarlyTrack(std::sync::atomic::AtomicU8);
+
+const EARLY_GIVEN: u8 = 1;
+const EARLY_UNDRAINED: u8 = 2;
+const EARLY_DONE: u8 = 3;
+
+impl EarlyTrack {
+    pub(crate) fn give(&self) -> bool {
+        self.0.compare_exchange(0, EARLY_GIVEN, Relaxed, Relaxed).is_ok()
+    }
+
+    pub(crate) fn not_given(&self) {
+        let _ = self.0.compare_exchange(EARLY_GIVEN, 0, Relaxed, Relaxed);
+    }
+
+    pub(crate) fn made(&self, undrained: &Undrained) {
+        if self.0.compare_exchange(EARLY_GIVEN, EARLY_UNDRAINED, Relaxed, Relaxed).is_ok() {
+            let now = undrained.now.fetch_add(1, Relaxed) + 1;
+            undrained.most.fetch_max(now, Relaxed);
+        }
+    }
+
+    pub(crate) fn dealt_with(&self) {
+        let _ = self.0.compare_exchange(EARLY_GIVEN, EARLY_DONE, Relaxed, Relaxed);
+    }
+
+    pub(crate) fn drained(&self, undrained: &Undrained) {
+        if self.0.compare_exchange(EARLY_UNDRAINED, EARLY_DONE, Relaxed, Relaxed).is_ok() {
+            undrained.now.fetch_sub(1, Relaxed);
+        }
+    }
+}
+
+pub(crate) fn make_early_counted<T>(
+    early: &Early<T>,
+    track: &EarlyTrack,
+    undrained: &Undrained,
+    make: impl FnOnce() -> Option<T>,
+) -> MadeEarly {
+    early.make(|| {
+        let made = make()?;
+        track.made(undrained);
+        Some(made)
+    })
+}
+
+fn lock<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
+    mutex.lock().unwrap_or_else(|e| e.into_inner())
+}
 static MADE_UNLIKE: AtomicU64 = AtomicU64::new(0);
 
 /// Who needed a registry texture first and so made it.
@@ -504,25 +657,44 @@ pub(crate) enum Maker {
 }
 
 impl Hosted {
+    #[cfg(test)]
+    pub(crate) fn for_compaction_test(heap: u64) -> Arc<Self> {
+        let h = Self::described(Default::default(), [0; 14], MIP_HANDLE);
+        h.heap.store(heap, Relaxed);
+        Arc::new(h)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn failed_for_test(&self) {
+        assert!(self.made.set(None).is_ok());
+    }
+
     /// For the levels of `shape`: described, not made yet. `None`: the
     /// description is no texture's.
     fn make(shape: &Shape, kind: usize) -> Option<Hosted> {
         crate::host::host()?;
         let desc = crate::resource::placed_host_desc(&shape.desc)?;
-        Some(Hosted {
+        Some(Self::described(desc, shape.desc, kind))
+    }
+
+    fn described(desc: D3D12_RESOURCE_DESC, title: [u32; 14], kind: usize) -> Hosted {
+        Hosted {
             desc,
-            title: shape.desc,
+            title,
             made: OnceLock::new(),
             kind,
             ready: AtomicBool::new(false),
+            unlanded: AtomicBool::new(false),
             sent: AtomicU64::new(0),
             queued: Default::default(),
             left: AtomicBool::new(false),
             entries: Default::default(),
+            early: Early::new(),
+            early_state: Default::default(),
             rest: SHADER_READ,
-            #[cfg(feature = "diagnostics")]
-            present: std::sync::atomic::AtomicU32::new(crate::texlevels::NEVER_READ),
-        })
+            heap: AtomicU64::new(0),
+            present: std::sync::atomic::AtomicU32::new(NEVER_READ),
+        }
     }
 
     /// For the levels of a mip handle's `shape` (`crate::mips`): described,
@@ -551,21 +723,71 @@ impl Hosted {
         &self.desc
     }
 
+    /// A copy of this one in `texture` (`bytes` on the card, placed in a
+    /// fuller heap by `crate::texheap::relocate`, in the copy-destination
+    /// state): the same description and resting state, made already, never
+    /// drained. `crate::mips` copies every level into it and shows it in
+    /// this one's place.
+    /// (LarpCity PR #5691: heap compaction.)
+    pub(crate) fn moved(&self, texture: ID3D12Resource, bytes: u64) -> Arc<Hosted> {
+        let heap = crate::texheap::heap_of(&texture).unwrap_or(0);
+        ALIVE[0].fetch_add(1, Relaxed);
+        ALIVE[1].fetch_add(bytes, Relaxed);
+        let sized = &ALIVE_BY[size_class(bytes)];
+        sized[0].fetch_add(1, Relaxed);
+        sized[1].fetch_add(bytes, Relaxed);
+        MADE[self.kind].fetch_add(1, Relaxed);
+        let made = OnceLock::new();
+        let _ = made.set(Some((texture, bytes)));
+        Arc::new(Hosted {
+            desc: self.desc,
+            title: self.title,
+            made,
+            kind: self.kind,
+            ready: AtomicBool::new(false),
+            unlanded: AtomicBool::new(false),
+            sent: AtomicU64::new(0),
+            queued: Default::default(),
+            left: AtomicBool::new(false),
+            entries: Default::default(),
+            early: Early::new(),
+            early_state: Default::default(),
+            rest: self.rest,
+            heap: AtomicU64::new(heap),
+            present: std::sync::atomic::AtomicU32::new(self.present.load(Relaxed)),
+        })
+    }
+
+    /// The heap of the layer's pools its texture lies in; 0: none.
+    /// (LarpCity PR #5691: heap compaction.)
+    pub(crate) fn heap(&self) -> u64 {
+        self.heap.load(Relaxed)
+    }
+
+    /// Its first drain's copy is behind every list: what is in it now is
+    /// on the card for any copy out of it.
+    /// (LarpCity PR #5691: heap compaction.)
+    pub(crate) fn settled(&self) -> bool {
+        self.copied_before_any_reader() && self.queued.load(Relaxed) == 0
+    }
+
     /// A drain moved it to the shader-read state, ahead of a submission
     /// that is not yet the one readers may rely on ([`Hosted::set_sent`]
     /// is told that one): a mip handle's texture between its first upload
     /// and the completion of its level set.
     pub(crate) fn drained(&self) {
+        self.set_unlanded(false);
         self.ready.store(true, Relaxed);
+        self.early_drained();
     }
 
-    /// Diagnostics: a read of `shape`'s levels at `address` for a copy into
-    /// it found `missing` bytes of them not there: the first level from
-    /// which all were there is noted ([`complete_from`]).
-    #[cfg(feature = "diagnostics")]
-    fn read_for_copy(&self, address: u64, shape: &Shape, missing: u64) {
+    /// A read of `shape`'s levels at `address` for a copy into it found
+    /// `missing` bytes of them not there: the first level from which all
+    /// were there is noted ([`complete_from`]). Returns the level noted
+    /// before.
+    fn read_for_copy(&self, address: u64, shape: &Shape, missing: u64) -> u32 {
         let present = if missing == 0 { shape.held } else { complete_from(address, shape) };
-        self.present.store(present, Relaxed);
+        self.present.swap(present, Relaxed)
     }
 
     /// The texture, made now if none needed it before (`by`: who asks; one
@@ -574,41 +796,82 @@ impl Hosted {
     pub(crate) fn texture(&self, by: Maker) -> Option<&ID3D12Resource> {
         self.made
             .get_or_init(|| {
-                let _zone = larp_tracy::zone!("texture events: a host texture for the placement");
-                let host = crate::host::host()?;
-                let Some(texture) = crate::resource::placed_host_texture(&self.title) else {
-                    NOT_MADE.fetch_add(1, Relaxed);
-                    return None;
-                };
-                // SAFETY: plain queries on a live resource and device.
-                let (made, bytes) = unsafe {
-                    let made = texture.GetDesc();
-                    (made, host.device.GetResourceAllocationInfo(0, &[made]).SizeInBytes)
-                };
-                // What the footprints go by ([`footprints`]).
-                let d = &self.desc;
-                let unlike = (made.Dimension, made.Width, made.Height, made.DepthOrArraySize, made.MipLevels)
-                    != (d.Dimension, d.Width, d.Height, d.DepthOrArraySize, d.MipLevels)
-                    || (made.Format, made.SampleDesc.Count) != (d.Format, d.SampleDesc.Count);
-                if unlike && MADE_UNLIKE.fetch_add(1, Relaxed) == 0 {
-                    tracing::error!(
-                        ?made,
-                        described = ?d,
-                        "texture events: a host texture was made with another description than the one its levels' \
-                         footprints were worked out from (said once; counted)"
-                    );
+                // One made early is taken; one being made early is waited
+                // for. From here on none is made early.
+                if let Some(made) = self.early.close() {
+                    return Some(made);
                 }
-                ALIVE[0].fetch_add(1, Relaxed);
-                ALIVE[1].fetch_add(bytes, Relaxed);
-                let sized = &ALIVE_BY[size_class(bytes)];
-                sized[0].fetch_add(1, Relaxed);
-                sized[1].fetch_add(bytes, Relaxed);
-                MADE[self.kind].fetch_add(1, Relaxed);
-                MADE_BY[by as usize].fetch_add(1, Relaxed);
-                Some((texture, bytes))
+                let made = self.make_texture(by);
+                if made.is_none() {
+                    NOT_MADE.fetch_add(1, Relaxed);
+                }
+                made
             })
             .as_ref()
             .map(|(texture, _)| texture)
+    }
+
+    /// Makes the texture ahead of the drain that needs it (`crate::mips`'s
+    /// thread for it), unless it was made or is being made. Unlike
+    /// [`Hosted::texture`], a making that fails is not kept: the drain
+    /// asks again, as it would have with none made early.
+    pub(crate) fn make_early(&self) -> MadeEarly {
+        if self.made.get().is_some() {
+            return MadeEarly::Already;
+        }
+        let made = make_early_counted(&self.early, &self.early_state, &UNDRAINED, || self.make_texture(Maker::Thread));
+        if made == MadeEarly::Made {
+            // Into `made`, unless a drain has taken it there already.
+            let _ = self.texture(Maker::Thread);
+        }
+        made
+    }
+
+    pub(crate) fn give_early(&self) -> bool {
+        self.early_state.give()
+    }
+
+    pub(crate) fn not_given_early(&self) {
+        self.early_state.not_given();
+    }
+
+    pub(crate) fn early_dealt_with(&self) {
+        self.early_state.dealt_with();
+    }
+
+    fn early_drained(&self) {
+        self.early_state.drained(&UNDRAINED);
+    }
+
+    fn make_texture(&self, by: Maker) -> Option<(ID3D12Resource, u64)> {
+        let _zone = larp_tracy::zone!("texture events: a host texture for the placement");
+        let (texture, bytes) = crate::resource::placed_host_texture(&self.title)?;
+        // SAFETY: a live resource. Its allocation size was already returned by the allocator.
+        let made = unsafe { texture.GetDesc() };
+        // What the footprints go by ([`footprints`]).
+        let d = &self.desc;
+        let unlike = (made.Dimension, made.Width, made.Height, made.DepthOrArraySize, made.MipLevels)
+            != (d.Dimension, d.Width, d.Height, d.DepthOrArraySize, d.MipLevels)
+            || (made.Format, made.SampleDesc.Count) != (d.Format, d.SampleDesc.Count);
+        if unlike && MADE_UNLIKE.fetch_add(1, Relaxed) == 0 {
+            tracing::error!(
+                ?made,
+                described = ?d,
+                "texture events: a host texture was made with another description than the one its levels' \
+                 footprints were worked out from (said once; counted)"
+            );
+        }
+        ALIVE[0].fetch_add(1, Relaxed);
+        ALIVE[1].fetch_add(bytes, Relaxed);
+        let sized = &ALIVE_BY[size_class(bytes)];
+        sized[0].fetch_add(1, Relaxed);
+        sized[1].fetch_add(bytes, Relaxed);
+        MADE[self.kind].fetch_add(1, Relaxed);
+        MADE_BY[by as usize].fetch_add(1, Relaxed);
+        // For the heaps' compaction (`crate::mips` `compact`).
+        // (LarpCity PR #5691.)
+        self.heap.store(crate::texheap::heap_of(&texture).unwrap_or(0), Relaxed);
+        Some((texture, bytes))
     }
 
     /// The texture if it was made.
@@ -645,10 +908,19 @@ impl Hosted {
         self.ready.load(Relaxed)
     }
 
+    pub(crate) fn unlanded(&self) -> bool {
+        self.unlanded.load(std::sync::atomic::Ordering::Acquire)
+    }
+
+    pub(crate) fn set_unlanded(&self, value: bool) {
+        self.unlanded.store(value, std::sync::atomic::Ordering::Release);
+    }
+
     /// Its drain is recorded: its copy went ahead of submission `number`'s
     /// lists (the first such number is kept).
     pub(crate) fn set_sent(&self, number: u64) {
         let _ = self.sent.compare_exchange(0, number, Relaxed, Relaxed);
+        self.set_unlanded(false);
         self.ready.store(true, Relaxed);
     }
 
@@ -664,17 +936,19 @@ impl Hosted {
 
 impl Drop for Hosted {
     fn drop(&mut self) {
+        self.early_drained();
+        // (One made early that `made` never took is retired as made.)
+        let early = self.early.close();
         // (One that left before any needed it was never made.)
-        let Some(Some((texture, bytes))) = self.made.take() else { return };
+        let Some((texture, bytes)) = self.made.take().flatten().or(early) else { return };
         ALIVE[0].fetch_sub(1, Relaxed);
         ALIVE[1].fetch_sub(bytes, Relaxed);
         let by = &ALIVE_BY[size_class(bytes)];
         by[0].fetch_sub(1, Relaxed);
         by[1].fetch_sub(bytes, Relaxed);
         RETIRED[self.kind].fetch_add(1, Relaxed);
-        // A running submission may still read it; drop D3D12MA resource on
-        // `larp-reaper` instead of stalling the single lander thread.
-        crate::host::retire_release(0, texture);
+        // A running submission may still read it.
+        crate::host::retire(texture);
     }
 }
 
@@ -712,22 +986,24 @@ struct Registry {
     /// Title slots whose host slot shows a texture of the registry: by
     /// handle the view it was made from, and by address the handles and
     /// textures.
-    by_handle: BTreeMap<u64, Shown>,
+    // Slot and handle lookups are exact. Only entries and by_address need
+    // ordered ranges when the title releases an address interval.
+    by_handle: crate::host::FastMap<u64, Shown>,
     /// Title slots whose record a texture event wrote (device 0x230 through
     /// [`placed`]: the title's own view slot of the texture), with that
     /// record's key (`descriptor::record_key`). A record copied into a slot
     /// is not the slot's own ([`hold`]).
-    written: BTreeMap<u64, u64>,
+    written: crate::host::FastMap<u64, u64>,
     by_address: BTreeMap<u64, Vec<(u64, Arc<Hosted>)>>,
     /// Title slots whose host slot still shows a texture whose memory the
     /// title released ([`release`]): the view it was made from and the
     /// texture, until the slot is made again or made null ([`linger`]). The
     /// console's slot names the released memory until the title writes it.
-    lingering: BTreeMap<u64, (Shown, Arc<Hosted>)>,
+    lingering: crate::host::FastMap<u64, (Shown, Arc<Hosted>)>,
     /// By mip handle, in the order exchanged: the entries that wait behind
     /// the handle's entry until a drain has sent their texture's copies
-    /// ([`handle_shows`], [`handle_sent`]).
-    waiting: BTreeMap<u64, Vec<Entry>>,
+    /// ([`handle_shows`], [`handles_sent`]).
+    waiting: crate::host::FastMap<u64, Vec<Entry>>,
     /// Where the check goes on.
     #[cfg_attr(not(feature = "diagnostics"), allow(dead_code))]
     cursor: u64,
@@ -736,13 +1012,38 @@ struct Registry {
 impl Registry {
     /// The title slot at `handle` is made from `view` of the texture
     /// `found` has, or (none) shows no texture of the registry.
-    fn show(&mut self, handle: u64, view: &View, found: &Found) {
-        self.forget_slot(handle);
-        let (Ok((hosted, _)), View::Placed(_, resource, desc)) = (&found.texture, view) else { return };
+    fn show(&mut self, handle: u64, view: &View, found: &Found, position: Option<usize>) {
+        let (Ok((hosted, resolved)), View::Placed(_, resource, desc)) = (&found.texture, view) else {
+            self.forget_slot(handle);
+            return;
+        };
         let at = address(desc);
         let mut words = [0; 10];
         words.copy_from_slice(&desc[..10]);
-        self.by_handle.insert(handle, Shown { address: at, key: crate::resource::placed_desc_key(resource), view: words });
+        let shown = Shown { address: at, key: crate::resource::placed_desc_key(resource), view: words, resolved: *resolved };
+        // A mip change often rebinds the same slot at the same address.
+        // Preserve the reverse index and its allocation in this common case.
+        if let Some(old) = self.by_handle.get_mut(&handle)
+            && old.address == at
+            && let Some(slots) = self.by_address.get_mut(&at)
+            && let Some(at) = position
+        {
+            // Found by hold under this same registry lock.
+            debug_assert_eq!(slots[at].0, handle);
+            *old = shown;
+            let texture = &mut slots[at].1;
+            if !Arc::ptr_eq(texture, hosted) {
+                *texture = hosted.clone();
+            }
+            // Match forget_slot followed by push, including the order in
+            // which the next drain will remake the other copied slots.
+            if at + 1 < slots.len() {
+                slots[at..].rotate_left(1);
+            }
+            return;
+        }
+        self.forget_slot(handle);
+        self.by_handle.insert(handle, shown);
         self.by_address.entry(at).or_default().push((handle, hosted.clone()));
     }
 
@@ -813,21 +1114,29 @@ struct Late {
     hosted: Arc<Hosted>,
     shape: Arc<Shape>,
     address: u64,
+    read_by: ReadBy,
     state: Mutex<Bytes>,
-    /// Told when a read ends or the upload is dropped (a drain waits for a
-    /// read the texture thread is in).
-    settled: std::sync::Condvar,
+    /// Both readers must finish this event before advancing in queue order.
+    settled: Condvar,
 }
 // SAFETY: D3D12 resources are free-threaded.
 unsafe impl Send for Late {}
 // SAFETY: as above.
 unsafe impl Sync for Late {}
 
+enum ReadBy {
+    Either,
+    /// `ours` can run before the write. Only the drain may read its result.
+    DrainOnly,
+}
+
 enum Bytes {
     /// Not read yet.
     Waiting,
     /// One thread is reading them.
     Reading,
+    /// Released while reading. The reader still owns its turn until it exits.
+    Cancelled,
     /// In upload memory (the buffer and the offset in it; none: they could
     /// not be detiled, no copy), with the bytes counted against [`BOUND`].
     Read(Option<(ID3D12Resource, u64)>, u64),
@@ -836,50 +1145,82 @@ enum Bytes {
     Dropped,
 }
 
+impl Bytes {
+    fn pending(&self) -> bool {
+        matches!(self, Self::Waiting | Self::Reading | Self::Cancelled)
+    }
+}
+
 impl Late {
-    fn new(hosted: Arc<Hosted>, shape: Arc<Shape>, address: u64) -> Arc<Late> {
-        Arc::new(Late { hosted, shape, address, state: Mutex::new(Bytes::Waiting), settled: std::sync::Condvar::new() })
+    fn new(hosted: Arc<Hosted>, shape: Arc<Shape>, address: u64, read_by: ReadBy) -> Arc<Late> {
+        Arc::new(Late { hosted, shape, address, read_by, state: Mutex::new(Bytes::Waiting), settled: Condvar::new() })
     }
 
     fn state(&self) -> std::sync::MutexGuard<'_, Bytes> {
         self.state.lock().unwrap_or_else(|e| e.into_inner())
     }
+
+    // Both queues follow registry order. Neither reader may pass a read
+    // owned by the other. Wait with only the event mutex, never the shard,
+    // registry or upload queue: the owner needs those to publish metadata.
+    fn read_with(&self, by_drain: bool, read: impl FnOnce() -> Bytes) {
+        {
+            let mut state = self.state();
+            // A drain-only event holds the worker's place even before its
+            // read starts. The drain always reaches it before later uploads.
+            let wait_for_drain = !by_drain && matches!(self.read_by, ReadBy::DrainOnly);
+            while matches!(*state, Bytes::Reading | Bytes::Cancelled)
+                || (wait_for_drain && matches!(*state, Bytes::Waiting))
+            {
+                state = self.settled.wait(state).unwrap_or_else(|e| e.into_inner());
+            }
+            if !matches!(*state, Bytes::Waiting) {
+                return;
+            }
+            *state = Bytes::Reading;
+        }
+
+        // Keep Reading visible through all metadata updates. A panic on
+        // either path must also release the other reader.
+        let (next, panic) = match std::panic::catch_unwind(std::panic::AssertUnwindSafe(read)) {
+            Ok(next) => (next, None),
+            Err(error) => (Bytes::Waiting, Some(error)),
+        };
+        let mut state = self.state();
+        *state = if matches!(*state, Bytes::Cancelled) { Bytes::Dropped } else { next };
+        self.settled.notify_all();
+        if let Some(error) = panic {
+            drop(state);
+            if by_drain {
+                std::panic::resume_unwind(error);
+            }
+            tracing::warn!("texture events: reader panicked, leaving unread bytes to the drain");
+            state = self.state();
+        }
+        // A worker over the upload bound hands this read back to the drain.
+        // A later, smaller upload must not overtake it.
+        while !by_drain && state.pending() {
+            state = self.settled.wait(state).unwrap_or_else(|e| e.into_inner());
+        }
+    }
 }
 
-/// Reads and detiles `late`'s bytes unless that is done, being done by the
-/// other reader (a drain then waits for it) or of no use any more.
+/// Reads and detiles `late`'s bytes unless done or of no use any more.
 /// `by_drain`: a drain reads what the texture thread has not reached; the
 /// texture thread leaves an upload over the upload bound to the drain.
 fn read_late(late: &Late, by_drain: bool) {
-    {
-        let mut state = late.state();
-        while by_drain && matches!(*state, Bytes::Reading) {
-            state = late.settled.wait(state).unwrap_or_else(|e| e.into_inner());
-        }
-        if !matches!(*state, Bytes::Waiting) {
-            return;
-        }
-        *state = Bytes::Reading;
-    }
+    late.read_with(by_drain, || read_bytes(late, by_drain));
+}
+
+fn read_bytes(late: &Late, by_drain: bool) -> Bytes {
     let _zone = larp_tracy::zone!("texture events: detile");
     #[cfg(feature = "diagnostics")]
     let began = std::time::Instant::now();
-    // No lock is held over the read: a release marks the upload and goes on.
-    let settle = |to: Bytes| {
-        let mut state = late.state();
-        let kept = matches!(*state, Bytes::Reading);
-        if kept {
-            *state = to;
-        }
-        drop(state);
-        late.settled.notify_all();
-        kept
-    };
     // The host texture, if no slot needed it yet: here, on the texture
     // thread, for nearly every one. One the host has no memory for has no
     // copy, and its entry leaves: its views read null.
     if late.hosted.texture(if by_drain { Maker::Drain } else { Maker::Thread }).is_none() {
-        if settle(Bytes::Read(None, 0)) {
+        if matches!(*late.state(), Bytes::Reading) {
             add(REFUSED, 1);
             let gone = with_registry(|r| {
                 let its = r.entries.get(&late.address).is_some_and(|e| Arc::ptr_eq(&e.hosted, &late.hosted));
@@ -892,7 +1233,7 @@ fn read_late(late: &Late, by_drain: bool) {
                 told(late.address);
             }
         }
-        return;
+        return Bytes::Read(None, 0);
     }
     let footprints = late.shape.footprints(&late.hosted.desc);
     let memory = footprints.and_then(|f| {
@@ -909,8 +1250,7 @@ fn read_late(late: &Late, by_drain: bool) {
     });
     let (Some(f), Some((buffer, offset, at))) = (footprints, memory) else {
         // No upload memory: the drain's turn, which goes without the copy.
-        settle(if by_drain { Bytes::Read(None, 0) } else { Bytes::Waiting });
-        return;
+        return if by_drain { Bytes::Read(None, 0) } else { Bytes::Waiting };
     };
     let mut hash = None;
     let reader = if by_drain { Reader::Drain } else { Reader::Thread };
@@ -921,23 +1261,25 @@ fn read_late(late: &Late, by_drain: bool) {
         crate::texture::detile_into(&late.shape.layout, tiled, at, &f.parts)
     });
     let counted = if by_drain { 0 } else { f.total };
-    if !settle(Bytes::Read(detiled.then_some((buffer, offset)), counted)) {
+    if !matches!(*late.state(), Bytes::Reading) {
         // Released while it was read: the bytes may be anything.
         add(READ_RELEASED, 1);
-        return;
+        return Bytes::Dropped;
     }
     #[cfg(feature = "diagnostics")]
     add(if by_drain { DRAIN_READ_US } else { LATE_US }, began.elapsed().as_micros() as u64);
     if !detiled {
         add(NOT_DETILED, 1);
-        return;
+        return Bytes::Read(None, counted);
     }
     add(if by_drain { BYTES_AT_DRAIN } else { BYTES_AT_EVENT }, f.total);
     if by_drain {
         add(DEFERRED, 1);
     }
-    #[cfg(feature = "diagnostics")]
-    late.hosted.read_for_copy(late.address, &late.shape, _missing);
+    let before = late.hosted.read_for_copy(late.address, &late.shape, _missing);
+    if filled_on() {
+        filled_read(late, before);
+    }
     // (Bytes not there are counted in diagnostics builds only.)
     if hash.is_some() || _missing > 0 {
         with_registry(|r| {
@@ -955,141 +1297,96 @@ fn read_late(late: &Late, by_drain: bool) {
             }
         });
     }
+    Bytes::Read(Some((buffer, offset)), counted)
 }
 
-enum TextureWork {
-    Late(Arc<Late>),
-    PreMake(Arc<Hosted>),
+// Each address has one reader. Producers enqueue under the registry lock,
+// in the same order as the drain's uploads. Never hold a shard across a
+// read: read_late may itself take the registry and upload locks.
+#[derive(Default)]
+struct Shard {
+    waiting: Mutex<VecDeque<(Arc<Late>, crate::list::DetileQueued)>>,
+    ready: Condvar,
 }
 
-fn texture_pool() -> Option<&'static Mutex<std::sync::mpsc::Sender<TextureWork>>> {
-    static POOL: OnceLock<Option<Mutex<std::sync::mpsc::Sender<TextureWork>>>> = OnceLock::new();
+impl Shard {
+    fn push(&self, late: Arc<Late>) {
+        lock(&self.waiting).push_back((late, crate::list::DetileQueued::new()));
+        self.ready.notify_one();
+    }
+
+    fn pop(&self) -> Arc<Late> {
+        let mut waiting = lock(&self.waiting);
+        loop {
+            if let Some((late, _)) = waiting.pop_front() {
+                return late;
+            }
+            waiting = self.ready.wait(waiting).unwrap_or_else(|e| e.into_inner());
+        }
+    }
+
+    fn run(&self) {
+        loop {
+            let late = self.pop();
+            read_late(&late, false);
+        }
+    }
+}
+
+/// New Windows threads start at NORMAL. Keep that priority and only apply
+/// the optional E-core affinity. A failed placement must not strand work.
+pub(crate) fn start_texture_worker(name: &str) {
+    if std::panic::catch_unwind(|| {
+        larp_tracy::thread_name(name);
+        crate::host::background_thread(true);
+    }).is_err() {
+        tracing::warn!("{name}: background worker setup panicked, continuing");
+    }
+}
+
+fn texture_threads(logical: usize, setting: Option<&str>) -> usize {
+    setting
+        .and_then(|s| s.trim().parse().ok())
+        .filter(|n| (1..=8).contains(n))
+        .unwrap_or_else(|| crate::mips::pool_workers(logical))
+}
+
+fn shard_index(address: u64, count: usize) -> usize {
+    if count <= 1 {
+        return 0;
+    }
+    // SplitMix64 finalizer on the page number so aligned strides also spread
+    // across readers, while every event for a page keeps the same reader.
+    let mut x = address >> 12;
+    x = (x ^ (x >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+    x = (x ^ (x >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+    (x ^ (x >> 31)) as usize % count
+}
+
+/// Route only over successful starts. With no readers the drain still
+/// owns every pending upload and reads it inline.
+fn texture_shards() -> &'static [Arc<Shard>] {
+    static POOL: OnceLock<Vec<Arc<Shard>>> = OnceLock::new();
     POOL.get_or_init(|| {
-        let default_workers = if std::thread::available_parallelism().map_or(0, |n| n.get()) >= 12 {
-            6
-        } else {
-            4
-        };
-        let count: usize = std::env::var("LARP_TEXTURE_WORKERS")
-            .ok()
-            .and_then(|v| v.parse().ok())
-            .unwrap_or(default_workers)
-            .clamp(1, 8);
-        let (send, receive) = std::sync::mpsc::channel::<TextureWork>();
-        let rx = Arc::new(Mutex::new(receive));
-        let mut spawned = 0usize;
-        for idx in 0..count {
-            let rx = rx.clone();
-            let work = move || loop {
-                let next = {
-                    let guard = rx.lock().unwrap_or_else(|e| e.into_inner());
-                    guard.recv()
-                };
-                match next {
-                    Ok(TextureWork::Late(late)) => read_late(&late, false),
-                    Ok(TextureWork::PreMake(hosted)) => {
-                        let _ = hosted.texture(Maker::Thread);
-                    }
-                    Err(_) => break,
-                }
+        let logical = std::thread::available_parallelism().map_or(1, |n| n.get());
+        let count = texture_threads(logical, std::env::var("LARP_TEXEVENT_THREADS").ok().as_deref());
+        let mut shards = Vec::with_capacity(count);
+        for i in 0..count {
+            let shard = Arc::new(Shard::default());
+            let reader = shard.clone();
+            let name = format!("larp-textures-{i}");
+            let builder = std::thread::Builder::new().name(name.clone());
+            let run = move || {
+                start_texture_worker(&name);
+                reader.run();
             };
-            match std::thread::Builder::new().name(format!("larp-textures-{idx}")).spawn(work) {
-                Ok(_) => spawned += 1,
-                Err(e) => {
-                    tracing::warn!("texture events: failed to spawn texture worker {idx}: {e}");
-                }
+            match builder.spawn(run) {
+                Ok(_) => shards.push(shard),
+                Err(error) => tracing::warn!(%error, i, "texture events: reader unavailable"),
             }
         }
-        if spawned > 0 {
-            tracing::info!(workers = spawned, "texture events: background detile pool started (LARP_TEXTURE_WORKERS)");
-            Some(Mutex::new(send))
-        } else {
-            tracing::warn!("texture events: no texture workers started, the drains read the textures' bytes");
-            None
-        }
+        shards
     })
-    .as_ref()
-}
-
-/// Hands `late` to the background texture worker pool, started at the first
-/// one (`LARP_TEXTURE_WORKERS`, default 4 or 6 on 12+ threads, clamped 1..=8).
-/// Workers run on unrestricted cores so detiling and D3D12 texture creation
-/// during fast streaming do not stall the submit thread or compete with the
-/// V-Cache CCD.
-fn send_late(late: &Arc<Late>) {
-    premake_hosted(late.hosted.clone());
-    if let Some(send) = texture_pool() {
-        let _ = send
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .send(TextureWork::Late(late.clone()));
-    }
-}
-
-fn premake_pool() -> Option<&'static Mutex<std::sync::mpsc::Sender<Arc<Hosted>>>> {
-    static POOL: OnceLock<Option<Mutex<std::sync::mpsc::Sender<Arc<Hosted>>>>> = OnceLock::new();
-    POOL.get_or_init(|| {
-        let count = if std::thread::available_parallelism().map_or(0, |n| n.get()) >= 12 {
-            2
-        } else {
-            1
-        };
-        let (send, receive) = std::sync::mpsc::channel::<Arc<Hosted>>();
-        let rx = Arc::new(Mutex::new(receive));
-        let mut spawned = 0usize;
-        for idx in 0..count {
-            let rx = rx.clone();
-            let work = move || loop {
-                let next = {
-                    let guard = rx.lock().unwrap_or_else(|e| e.into_inner());
-                    guard.recv()
-                };
-                match next {
-                    Ok(hosted) => {
-                        let _ = hosted.texture(Maker::Thread);
-                    }
-                    Err(_) => break,
-                }
-            };
-            match std::thread::Builder::new()
-                .name(format!("larp-tex-premake-{idx}"))
-                .spawn(work)
-            {
-                Ok(_) => spawned += 1,
-                Err(e) => {
-                    tracing::warn!("texture events: failed to spawn premake worker {idx}: {e}");
-                }
-            }
-        }
-        if spawned > 0 {
-            tracing::info!(
-                workers = spawned,
-                "texture events: dedicated priority texture premake pool started"
-            );
-            Some(Mutex::new(send))
-        } else {
-            None
-        }
-    })
-    .as_ref()
-}
-
-/// Offloads lazy D3D12 placed-texture creation for `hosted` (e.g. `mips`
-/// `Op::Copy` shrink targets) onto a dedicated priority `larp-tex-premake`
-/// pool (never head-of-line blocked behind slow CPU detiling in
-/// `larp-textures`) so `Host::texture_send` hits a warm `OnceLock`.
-pub(crate) fn premake_hosted(hosted: Arc<Hosted>) {
-    if hosted.made().is_some() || hosted.unmade() {
-        return;
-    }
-    if let Some(send) = premake_pool() {
-        let _ = send.lock().unwrap_or_else(|e| e.into_inner()).send(hosted);
-    } else if let Some(send) = texture_pool() {
-        let _ = send
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .send(TextureWork::PreMake(hosted));
-    }
 }
 
 struct Arena {
@@ -1101,45 +1398,23 @@ struct Arena {
 #[derive(Default)]
 struct Queue {
     uploads: Vec<Pending>,
-    /// `(address, index into uploads)` for O(log U + k) release invalidation,
-    /// paired with `[min_upload_addr, max_upload_addr]` for O(1) out-of-range skip.
-    upload_index: BTreeMap<(u64, usize), ()>,
-    min_upload_addr: u64,
-    max_upload_addr: u64,
     /// Title slots the events wrote, to make at the drain.
     mirrors: Vec<u64>,
+    /// Title slots showing a texture whose levels with bytes changed, made
+    /// again at the drain after its copy (`LARP_FILLED_LEVELS`).
+    remakes: Vec<u64>,
     /// Title slots to make null at the drain if their host slot still shows
     /// that texture (its memory was released).
     unbind: Vec<(u64, Arc<Hosted>)>,
     /// Upload bytes waiting.
     bytes: u64,
     arena: Option<Arena>,
-    /// Uploads into title texture objects' host copies (the video planes),
-    /// in event order, their bytes taken at the event ([`take_objects`]).
-    objects: Vec<ObjectUpload>,
-}
-
-impl Queue {
-    fn push_upload(&mut self, pending: Pending) {
-        let addr = pending.late.address;
-        let idx = self.uploads.len();
-        if idx == 0 {
-            self.min_upload_addr = addr;
-            self.max_upload_addr = addr;
-        } else {
-            self.min_upload_addr = self.min_upload_addr.min(addr);
-            self.max_upload_addr = self.max_upload_addr.max(addr);
-        }
-        self.uploads.push(pending);
-        self.upload_index.insert((addr, idx), ());
-    }
-
-    fn take_uploads(&mut self) -> Vec<Pending> {
-        self.upload_index.clear();
-        self.min_upload_addr = 0;
-        self.max_upload_addr = 0;
-        std::mem::take(&mut self.uploads)
-    }
+    /// Arenas made and not cut from yet, for the next that is short of room
+    /// (`LARP_UPLOAD_ARENA_SHARED`, [`upload_then`]).
+    spares: Vec<Arena>,
+    /// A thread (or the arena thread, [`make_ahead`]) is making an arena:
+    /// a cut short of room waits for it rather than making one of its own.
+    making: bool,
 }
 // SAFETY: D3D12 objects are free-threaded; the arena's mapping is written
 // only by the thread that cut the piece.
@@ -1158,8 +1433,7 @@ enum Made {
     Arena(Arena),
 }
 
-/// A cut of upload memory: the buffer, the offset in it, where the CPU
-/// writes the bytes.
+/// The upload buffer, offset and mapped CPU pointer for a cut.
 type Cut = (ID3D12Resource, u64, *mut u8);
 
 /// The upload memory `want` asks for. Called with no lock held: a creation
@@ -1180,6 +1454,16 @@ fn make_upload(want: Want) -> Option<Made> {
 }
 
 impl Queue {
+    // Under the registry lock, give both readers the same order, including
+    // uploads the worker must wait for without reading.
+    fn enqueue(&mut self, late: Arc<Late>, frame: u64, shards: &[Arc<Shard>]) {
+        late.hosted.queued.fetch_add(1, Relaxed);
+        self.uploads.push(Pending { late: late.clone(), frame });
+        if !shards.is_empty() {
+            shards[shard_index(late.address, shards.len())].push(late);
+        }
+    }
+
     /// `len` bytes of upload memory on [`PLACEMENT`], cut from the arena, or
     /// what must be made first. `made`, memory made for an earlier `Want` of
     /// the same `len`: a buffer of its own is taken; an arena replaces the
@@ -1210,29 +1494,142 @@ impl Queue {
     }
 }
 
-/// `len` bytes of upload memory cut under `QUEUE`, and `then` run on the
-/// queue with the cut in the same lock section. `may` decides under the
-/// lock whether to cut at all (`None` if not).
-///
-/// `QUEUE` protects the queue only: memory to be made (a new arena, or a
-/// buffer of its own over [`OWN_UPLOAD`]) is made with the lock let go
-/// ([`make_upload`]), so that the drains are not held up by a creation;
-/// then the lock is taken again, `may` decided again, and the cut made
-/// with the new memory, which replaces the arena only if it still lacks
-/// room (another cut may have made one meanwhile; the spare is let go after
-/// the lock).
+static QUEUE: Mutex<Option<Queue>> = Mutex::new(None);
+
+/// Spare arenas kept at most ([`Queue::spares`]): each holds 32 MiB of a
+/// heap of upload memory.
+const SPARES: usize = 2;
+/// How long a cut short of room waits for another thread's arena before it
+/// makes one itself (a creation that never ends must not stop the uploads).
+const ARENA_WAIT: std::time::Duration = std::time::Duration::from_secs(2);
+
+/// What a cut short of arena room does ([`upload_then`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Short {
+    /// Installs a spare arena.
+    Spare,
+    /// Waits for the arena another thread is making.
+    Wait,
+    /// Makes the arena itself (and says so in [`Queue::making`]).
+    Make,
+}
+
+/// [`Short`] for a queue with `spares` spare arenas, an arena being made
+/// or not, after a wait that `waited_out` or not.
+fn short(spares: usize, making: bool, waited_out: bool) -> Short {
+    if spares > 0 {
+        Short::Spare
+    } else if making && !waited_out {
+        Short::Wait
+    } else {
+        Short::Make
+    }
+}
+
+/// Begin refilling at one quarter of an arena. Once there is a spare,
+/// top up to the limit regardless of the current cut position.
+fn ahead(used: Option<u64>, spares: usize, making: bool) -> bool {
+    if making || spares >= SPARES {
+        return false;
+    }
+    used.is_some_and(|used| spares > 0 || used > ARENA / 4)
+}
+
+impl Queue {
+    fn make_ahead(&mut self) -> bool {
+        let go = crate::perf_flags::upload_arena_ahead()
+            && ahead(self.arena.as_ref().map(|a| a.used), self.spares.len(), self.making);
+        if go {
+            self.making = true;
+        }
+        go
+    }
+
+    /// An arena made ([`make_upload`]) kept as a spare; one past
+    /// [`SPARES`] is handed back, to be let go after the lock.
+    fn keep_spare(&mut self, arena: Arena) -> Option<Arena> {
+        if self.spares.len() < SPARES {
+            self.spares.push(arena);
+            None
+        } else {
+            Some(arena)
+        }
+    }
+}
+
+/// Woken when an arena being made ([`Queue::making`]) is there or failed.
+static ARENA_MADE: std::sync::Condvar = std::sync::Condvar::new();
+
+/// Reserve and publish an upload under one lock. Driver calls happen
+/// outside it. After each unlock, recheck both the caller's condition and
+/// the available space. An oversized upload always gets its own buffer.
 fn upload_then<R>(len: u64, may: impl Fn(&Queue) -> bool, then: impl FnOnce(&mut Queue, Cut) -> R) -> Option<R> {
-    let want = {
-        let mut g = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
+    let shared = crate::perf_flags::upload_arena_shared();
+    let mut waiting = None;
+    // COM releases can enter the driver. Retire arenas after unlocking.
+    let mut gone: Vec<Arena> = Vec::new();
+    let mut g = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
+    let want = loop {
         let q = g.get_or_insert_with(Queue::default);
         if !may(q) {
+            drop(g);
+            drop(gone);
             return None;
         }
         match q.cut(len, None) {
-            Ok((cut, _)) => return Some(then(q, cut)),
-            Err(want) => want,
+            Ok((cut, _)) => {
+                let ahead = shared && q.make_ahead();
+                let r = then(q, cut);
+                drop(g);
+                drop(gone);
+                if ahead {
+                    make_ahead();
+                }
+                return Some(r);
+            }
+            Err(want @ Want::Own(_)) => break want,
+            Err(want) if !shared => break want,
+            Err(Want::Arena) => match short(
+                q.spares.len(),
+                q.making,
+                waiting.get_or_insert_with(std::time::Instant::now).elapsed() >= ARENA_WAIT,
+            ) {
+                Short::Spare => {
+                    let spare = q.spares.pop().expect("a spare arena");
+                    gone.extend(q.arena.replace(spare));
+                }
+                Short::Wait => {
+                    g = ARENA_MADE
+                        .wait_timeout(g, std::time::Duration::from_millis(100))
+                        .unwrap_or_else(|e| e.into_inner())
+                        .0;
+                }
+                Short::Make => {
+                    // Waited out another's making: this one is made beside
+                    // it, and `making` stays the other's.
+                    let mine = !q.making;
+                    q.making = true;
+                    drop(g);
+                    let made = make_upload(Want::Arena);
+                    g = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
+                    let q = g.get_or_insert_with(Queue::default);
+                    if mine {
+                        q.making = false;
+                    }
+                    let Some(Made::Arena(arena)) = made else {
+                        ARENA_MADE.notify_all();
+                        drop(g);
+                        drop(gone);
+                        return None;
+                    };
+                    gone.extend(q.keep_spare(arena));
+                    ARENA_MADE.notify_all();
+                }
+            },
         }
     };
+    drop(g);
+    drop(gone);
     let made = make_upload(want)?;
     let mut g = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
     let q = g.get_or_insert_with(Queue::default);
@@ -1248,7 +1645,43 @@ fn upload_then<R>(len: u64, may: impl Fn(&Queue) -> bool, then: impl FnOnce(&mut
     Some(r)
 }
 
-static QUEUE: Mutex<Option<Queue>> = Mutex::new(None);
+/// Makes the next arena on the arena thread (started at the first), kept as
+/// a spare ([`Queue::spares`]); [`Queue::making`] is set by the caller and
+/// cleared here. Without the thread, nothing is made ahead.
+fn make_ahead() {
+    static THREAD: OnceLock<Option<std::sync::mpsc::SyncSender<()>>> = OnceLock::new();
+    let thread = THREAD.get_or_init(|| {
+        let (send, receive) = std::sync::mpsc::sync_channel::<()>(1);
+        let work = move || {
+            crate::host::frame_thread();
+            for () in receive {
+                let made = make_upload(Want::Arena);
+                let mut g = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
+                let q = g.get_or_insert_with(Queue::default);
+                q.making = false;
+                let extra = match made {
+                    Some(Made::Arena(arena)) => q.keep_spare(arena),
+                    _ => None,
+                };
+                drop(g);
+                ARENA_MADE.notify_all();
+                drop(extra);
+            }
+        };
+        match std::thread::Builder::new().name("larp-upload-arenas".into()).spawn(work) {
+            Ok(_) => Some(send),
+            Err(e) => {
+                tracing::warn!("texture events: no arena thread, arenas are made when one runs out: {e}");
+                None
+            }
+        }
+    });
+    let sent = thread.as_ref().is_some_and(|send| send.try_send(()).is_ok());
+    if !sent {
+        with_queue(|q| q.making = false);
+        ARENA_MADE.notify_all();
+    }
+}
 
 fn with_queue<R>(f: impl FnOnce(&mut Queue) -> R) -> R {
     let mut g = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
@@ -1289,7 +1722,6 @@ fn with_runs<R>(address: u64, size: usize, runs: &[(u64, u64)], reader: Reader, 
             read.resize(size, 0);
         }
         let bytes = &mut read[..size];
-        #[cfg_attr(not(feature = "diagnostics"), allow(unused_mut))]
         let mut missing = 0;
         for &(at, len) in runs {
             let (at, len) = (at as usize, len as usize);
@@ -1297,8 +1729,7 @@ fn with_runs<R>(address: u64, size: usize, runs: &[(u64, u64)], reader: Reader, 
             let from = address + at as u64;
             if !crate::host::read_title(from as *const u8, piece) {
                 add(UNREADABLE + reader as usize, 1);
-                #[cfg(feature = "diagnostics")]
-                {
+                if cfg!(feature = "diagnostics") || filled_on() {
                     missing += (len as u64).saturating_sub(crate::texture::mapped_bytes(from as *const u8, len));
                 }
                 // The piecewise copy skips what is not there: zeros first,
@@ -1340,23 +1771,234 @@ fn not_there(r: &Registry, entry: (u64, u64), shape: &Shape, missing: u64, at_dr
     follow(NOT_THERE, entry, None, frame, seen);
 }
 
-/// Diagnostics: the first title level of `shape` from which every level's
+/// The first title level of `shape` from which every level's
 /// bytes at `address` are there now (by 64 KiB block,
 /// `crate::texture::mapped_bytes`), the levels from `l` on being the pieces
 /// [`runs`] gives for `l` (the smaller levels first in each slice). Where
 /// the layout's slices are not the title's (3D, thick), all or nothing.
-/// `crate::texlevels::NONE_THERE`: not even the smallest level.
-#[cfg(feature = "diagnostics")]
+/// `NONE_THERE`: not even the smallest level.
 fn complete_from(address: u64, shape: &Shape) -> u32 {
-    let there = |pieces: &[(u64, u64)]| {
-        pieces.iter().all(|&(at, len)| crate::texture::mapped_bytes((address + at) as *const u8, len as usize) >= len)
-    };
+    first_complete(shape, |at, len| {
+        crate::texture::mapped_bytes((address + at) as *const u8, len as usize) >= len
+    })
+}
+
+fn first_complete(shape: &Shape, mapped: impl Fn(u64, u64) -> bool) -> u32 {
+    let there = |pieces: &[(u64, u64)]| pieces.iter().all(|&(at, len)| mapped(at, len));
     (shape.held..shape.layout.desc.mips.max(shape.held + 1))
         .find(|&level| match runs(&shape.layout, level) {
             Some(pieces) => there(&pieces),
             None => level == shape.held && there(&shape.runs),
         })
-        .unwrap_or(crate::texlevels::NONE_THERE)
+        .unwrap_or(NONE_THERE)
+}
+
+/// `LARP_FILLED_LEVELS` (on; `=0` or `=off` disables it), ported from DILIH's
+/// `DILIH_FILLED_LEVELS` and `DILIH_FILLED_WATCH`: a placed texture whose read
+/// found pages of its finer levels not there (zeros, black) is shown from the
+/// first level whose bytes were all there ([`find`], [`shown_from`]); its slots
+/// are made again when that level changes ([`filled_read`]), and its memory is
+/// looked at again every [`WATCH_FRAMES`] frames until all its levels are there,
+/// read again once more of them are ([`filled_watch`]).
+fn filled_on() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = crate::enabled_by_default("LARP_FILLED_LEVELS");
+        tracing::info!(on, "textures: views start at the first level whose bytes are there (LARP_FILLED_LEVELS)");
+        on
+    })
+}
+
+/// The first title level a view of an entry shows: `held`, or with
+/// [`filled_on`] the first level whose bytes were there at its last read
+/// (`present`) where that is a later level below `end` (the host
+/// texture's last level + 1, in title levels).
+fn shown_from(held: u32, present: u32, end: u32) -> u32 {
+    if filled_on() { shown_from_levels(held, present, end) } else { held }
+}
+
+fn shown_from_levels(held: u32, present: u32, end: u32) -> u32 {
+    if present > held && present < end { present } else { held }
+}
+
+/// A texture's first level with all bytes there at its last read
+/// ([`Hosted`]'s `present`): no read of it went into a copy yet.
+pub(crate) const NEVER_READ: u32 = u32::MAX;
+/// Its last read found not even the smallest level's bytes all there.
+pub(crate) const NONE_THERE: u32 = u32::MAX - 1;
+
+/// Frames between looks at the memory of textures that lack levels.
+const WATCH_FRAMES: u64 = 8;
+/// Textures looked at in one pass, at most.
+const WATCH_MOST: usize = 256;
+
+/// A refill can rearm the same entry while a pass is checking its pages.
+/// The serial identifies the registry event, the generation the exact read.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Watch {
+    serial: u64,
+    generation: u64,
+}
+
+struct Watches {
+    entries: BTreeMap<u64, Watch>,
+    generation: u64,
+    after: u64,
+}
+
+impl Watches {
+    const fn new() -> Self {
+        Self { entries: BTreeMap::new(), generation: 0, after: u64::MAX }
+    }
+
+    fn arm(&mut self, address: u64, serial: u64) {
+        self.generation = self.generation.wrapping_add(1);
+        self.entries.insert(address, Watch { serial, generation: self.generation });
+    }
+
+    fn batch(&mut self) -> Vec<(u64, Watch)> {
+        use std::ops::Bound::{Excluded, Unbounded};
+        let batch: Vec<_> = self.entries.range((Excluded(self.after), Unbounded))
+            .chain(self.entries.range(..=self.after))
+            .take(WATCH_MOST)
+            .map(|(&address, &watch)| (address, watch))
+            .collect();
+        if let Some(&(last, _)) = batch.last() {
+            self.after = last;
+        }
+        batch
+    }
+
+    fn finish(&mut self, address: u64, watch: Watch) {
+        if self.entries.get(&address) == Some(&watch) {
+            self.entries.remove(&address);
+        }
+    }
+
+    fn rearm_if(&mut self, address: u64, expected: Watch, serial: u64) {
+        if self.entries.get(&address) == Some(&expected) {
+            self.arm(address, serial);
+        }
+    }
+}
+
+static LACKING: Mutex<Watches> = Mutex::new(Watches::new());
+/// Since the start: reads that lacked levels, slots made again for a change
+/// of the first level with bytes, reads again for levels come since.
+static FILLED: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
+
+fn lacking() -> std::sync::MutexGuard<'static, Watches> {
+    LACKING.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// After `late`'s read ([`read_late`]), whose texture noted `before` as its
+/// first level with bytes at the read before: one that lacks levels is
+/// watched, and if the level its views start at changed, the slots showing
+/// it are made again at the drain that sends this copy (the view's kept
+/// copies end, `crate::descriptor::stage::left`).
+fn filled_read(late: &Late, before: u32) {
+    let (held, end) = (late.shape.held, late.shape.base + late.shape.levels);
+    let now = late.hosted.present.load(Relaxed);
+    if now != held {
+        // Registry before watch lock. A cancelled read must never replace
+        // the watch of a new texture at the same address.
+        with_registry(|r| {
+            if let Some(e) = r.entries.get(&late.address)
+                && Arc::ptr_eq(&e.hosted, &late.hosted)
+            {
+                lacking().arm(late.address, e.serial);
+            }
+        });
+        let n = FILLED[0].fetch_add(1, Relaxed) + 1;
+        if n.is_power_of_two() {
+            tracing::info!(
+                reads = n,
+                remade = FILLED[1].load(Relaxed),
+                read_again = FILLED[2].load(Relaxed),
+                address = format_args!("{:#x}", late.address),
+                held,
+                first_with_bytes = now,
+                "textures: a read found levels without bytes; its views start at the first level with bytes (LARP_FILLED_LEVELS; said at powers of two)"
+            );
+        }
+    }
+    if shown_from_levels(held, before, end) == shown_from_levels(held, now, end) {
+        return;
+    }
+    let slots = slots_showing_batch(&[late.address]);
+    crate::descriptor::stage::left(late.address, late.address + 1);
+    FILLED[1].fetch_add(slots.len() as u64, Relaxed);
+    with_queue(|q| q.remakes.extend(slots));
+}
+
+/// Do not touch title memory for a texture the next drain already reads.
+fn retry_needed(present: u32, queued: u32, complete: impl FnOnce() -> u32) -> bool {
+    present != NEVER_READ && queued == 0 && complete() < present
+}
+
+/// Every [`WATCH_FRAMES`] frames (at a drain): the entries whose last read
+/// lacked levels are looked at again, and one with more levels there now
+/// is read again, as an event of the same view would ([`placed`]).
+fn filled_watch() {
+    static LAST: AtomicU64 = AtomicU64::new(0);
+    let frame = crate::frame::current();
+    let last = LAST.load(Relaxed);
+    if frame < last + WATCH_FRAMES || LAST.compare_exchange(last, frame, Relaxed, Relaxed).is_err() {
+        return;
+    }
+    let addresses = lacking().batch();
+    let mut done = Vec::new();
+    for (address, watch) in addresses {
+        let mut keep_watch = false;
+        let Some((shape, hosted)) = with_registry(|r| match r.entries.get(&address) {
+            Some(e) if e.serial == watch.serial => Some((e.shape.clone(), e.hosted.clone())),
+            Some(e) => {
+                // A refill on the same texture bumps its serial before the
+                // follow-up read completes. Re-arm with the current serial if
+                // levels are still missing so the watch is not dropped.
+                let present = e.hosted.present.load(Relaxed);
+                if present != NEVER_READ && present != e.shape.held {
+                    lacking().rearm_if(address, watch, e.serial);
+                    keep_watch = true;
+                }
+                None
+            }
+            None => None,
+        }) else {
+            if !keep_watch {
+                done.push((address, watch));
+            }
+            continue;
+        };
+        let present = hosted.present.load(Relaxed);
+        if present == shape.held {
+            done.push((address, watch));
+            continue;
+        }
+        if !retry_needed(present, hosted.queued.load(Relaxed), || complete_from(address, &shape)) {
+            continue;
+        }
+        let _one = EVENT.lock().unwrap_or_else(|e| e.into_inner());
+        with_registry(|r| {
+            if !r.entries.get(&address).is_some_and(|e| e.serial == watch.serial && Arc::ptr_eq(&e.hosted, &hosted))
+                || hosted.queued.load(Relaxed) != 0
+                || hosted.present.load(Relaxed) != present
+                || lacking().entries.get(&address) != Some(&watch)
+            {
+                return;
+            }
+            FILLED[2].fetch_add(1, Relaxed);
+            let late = Late::new(hosted.clone(), shape.clone(), address, ReadBy::Either);
+            let shards = texture_shards();
+            with_queue(|q| q.enqueue(late, frame, shards));
+        });
+    }
+    if !done.is_empty() {
+        let mut l = lacking();
+        for (address, watch) in done {
+            l.finish(address, watch);
+        }
+    }
 }
 
 /// Diagnostics, `crate::draw` `readable`: a stage binds `view` (a placed
@@ -1371,7 +2013,7 @@ fn drawn(view: &View, e: &Entry) {
     let held = e.shape.held;
     let shown = first.max(held);
     let present = e.hosted.present.load(Relaxed);
-    let kind = if present == crate::texlevels::NEVER_READ {
+    let kind = if present == NEVER_READ {
         if e.hosted.ready() { crate::texlevels::NEVER } else { crate::texlevels::NOT_DRAINED }
     } else if present > shown {
         crate::texlevels::MISSING
@@ -1552,11 +2194,10 @@ pub(crate) fn placed(view: &View) {
             }
         }
         // Under the registry's lock: the queue's order is the registry's.
-        hosted.queued.fetch_add(1, Relaxed);
-        let late = Late::new(hosted, shape, address);
-        with_queue(|q| q.push_upload(Pending { late: late.clone(), frame }));
+        let late = Late::new(hosted, shape, address, ReadBy::Either);
         let _zone = larp_tracy::zone!("texture events: the placement handed to the reader");
-        send_late(&late);
+        let shards = texture_shards();
+        with_queue(|q| q.enqueue(late, frame, shards));
     });
     #[cfg(not(feature = "diagnostics"))]
     let _ = others;
@@ -1581,6 +2222,16 @@ pub(crate) fn slot_written(handle: u64) {
     with_queue(|q| q.mirrors.push(handle));
 }
 
+#[cfg(test)]
+pub(crate) fn take_test_mirror(handle: u64) -> bool {
+    with_registry(|r| r.written.remove(&handle));
+    with_queue(|q| {
+        let before = q.mirrors.len();
+        q.mirrors.retain(|&h| h != handle);
+        q.mirrors.len() != before
+    })
+}
+
 /// A placed texture view the registry leaves at its 0x230 call, because a
 /// texture object lies at its address (counted).
 pub(crate) fn left(view: &View) {
@@ -1598,7 +2249,11 @@ pub(crate) fn left(view: &View) {
 /// The entry at `address` is another's, or none, from now on: a staged view
 /// of it (`crate::descriptor::stage`) is made again at its next use.
 fn told(address: u64) {
-    crate::descriptor::stage::changed(address, address + 1);
+    if crate::mips::is_handle(address) {
+        crate::descriptor::stage::mips_changed(&[address]);
+    } else {
+        crate::descriptor::stage::changed(address, address + 1);
+    }
 }
 
 /// Why [`lookup`] found no host texture for a record.
@@ -1739,11 +2394,16 @@ impl Found {
 fn find(r: &Registry, view: &View) -> Found {
     let View::Placed(false, resource, desc) = view else { return Found::none(Miss::Other, None) };
     let address = address(desc);
+    find_entry(r.entries.get(&address), address, crate::resource::placed_desc_key(resource), desc)
+}
+
+/// Resolve the view from the same entry that the hold decision examines.
+/// A matching entry can still yield a refused view, so preserve both.
+fn find_entry(entry: Option<&Entry>, address: u64, key: [u32; 14], desc: &[u32; 16]) -> Found {
     if address == 0 {
         return Found::none(Miss::NoMemory, None);
     }
-    let key = crate::resource::placed_desc_key(resource);
-    let e = match r.entries.get(&address) {
+    let e = match entry {
         Some(e) if e.key == key => e,
         Some(_) => return Found::none(Miss::Other, Some(NO_TEXTURE_OTHER)),
         None if crate::mips::is_handle(address) => return Found::none(Miss::Creation, Some(CREATION_NULL)),
@@ -1753,7 +2413,9 @@ fn find(r: &Registry, view: &View) -> Found {
     let Ok(mut words) = <[u32; 10]>::try_from(&desc[..10]) else {
         return Found { texture: Err(Miss::Other), miss: None, clamped };
     };
-    if e.shape.held > 0 && !from_level(&mut words, e.shape.base, e.shape.held, e.shape.levels) {
+    let held = shown_from(e.shape.held, e.hosted.present.load(Relaxed), e.shape.base + e.shape.levels);
+    // (A view with no levels, multisampled, is left as it was where it held all.)
+    if held > 0 && !from_level(&mut words, e.shape.base, held, e.shape.levels) && e.shape.held > 0 {
         return Found { texture: Err(Miss::Other), miss: Some(NO_TEXTURE_OTHER), clamped };
     }
     Found { texture: Ok((e.hosted.clone(), words)), miss: None, clamped }
@@ -1820,6 +2482,9 @@ struct Shown {
     address: u64,
     key: [u32; 14],
     view: [u32; 10],
+    /// Actual SRV words after applying the entry's base, present levels
+    /// and minimum LOD clamp. These can change without a new record.
+    resolved: [u32; 10],
 }
 
 /// What a slot showed when its host slot is to be made from a record of the
@@ -1906,8 +2571,16 @@ fn held() -> std::sync::MutexGuard<'static, BTreeMap<u64, Held>> {
     HELD.lock().unwrap_or_else(|e| e.into_inner())
 }
 
+pub(crate) enum HoldFor {
+    Draw,
+    Write,
+    Drain { same_key: bool, force_level_refresh: bool },
+}
+
 /// What [`hold`] decided for a making of a registry record.
 pub(crate) enum Hold {
+    /// The published descriptor is current. Leave both made keys intact.
+    Unchanged,
     /// The slot keeps showing what it shows.
     Keep,
     /// The slot is made from the record now, of what the registry had for
@@ -2077,7 +2750,7 @@ fn same_but_place(old_key: &[u32; 14], old: &[u32; 10], new_key: &[u32; 14], new
 /// The slot is made of the texture judged here ([`Hold::Make`]'s
 /// [`Found`]), read under the same lock: a mip handle's texture is
 /// exchanged by a storage worker (`crate::mips` `complete`) or made the
-/// entry by a drain ([`handle_sent`]), and a second reading after the
+/// entry by a drain ([`handles_sent`]), and a second reading after the
 /// decision could find the next one with no hold. A mip handle's texture
 /// that no drain has sent waits behind its entry and is not found here
 /// ([`handle_shows`]).
@@ -2087,44 +2760,51 @@ fn same_but_place(old_key: &[u32; 14], old: &[u32; 10], new_key: &[u32; 14], new
 /// registry when there is none. So a change of the registry comes either
 /// before the judgement, which sees it, or after the note, and finds the
 /// slot: an exchange of a mip handle's texture ([`handle_shows`],
-/// [`handle_sent`]) makes it again ([`slots_showing`]), and a release lets
+/// [`handles_sent`]) makes it again ([`slots_showing_batch`]), and a release lets
 /// it linger on the texture ([`release`]), both under the lock over the
 /// made keys (`crate::descriptor::host` `HostHeap::remake`,
 /// `HostHeap::unmake_shown`), which the making holds until the slot is
 /// written. A making that finds the texture cannot be shown takes the note
 /// back ([`unshown`]).
-pub(crate) fn hold(handle: u64, key: u64, view: &View, for_draw: bool) -> Hold {
+pub(crate) fn hold(handle: u64, key: u64, view: &View, reason: HoldFor) -> Hold {
     let View::Placed(false, resource, desc) = view else { return Hold::Make(None, Found::none(Miss::Other, None)) };
-    if HOLDING.load(Relaxed) > 0
-        && let Some(h) = held().get(&handle)
-        && h.key == key
-        && !h.due
-    {
-        if for_draw {
-            add(HELD_BINDS, 1);
+    let for_draw = matches!(reason, HoldFor::Draw);
+    let mut may_skip = matches!(reason, HoldFor::Drain { same_key: true, force_level_refresh: false });
+    if HOLDING.load(Relaxed) > 0 && let Some(h) = held().get(&handle) {
+        if h.key == key && !h.due {
+            if for_draw {
+                add(HELD_BINDS, 1);
+            }
+            return Hold::Keep;
         }
-        return Hold::Keep;
+        // A due flip or a hold for a different record still needs cleanup.
+        may_skip = false;
     }
     let address = address(desc);
     let new_key = crate::resource::placed_desc_key(resource);
-    let (texture, found) = with_registry(|r| {
+    let Some((texture, found)) = with_registry(|r| {
         // What the slot is made of if it is made: read under the lock the
         // decision is taken under.
-        let texture = find(r, view);
+        let entry = r.entries.get(&address);
+        let texture = find_entry(entry, address, new_key, desc);
         // What the slot shows: a texture of the registry, or one whose
         // memory the title released since (`released`), which the slot
         // shows until it is made again or its lists have finished.
-        let (showing, released) = match r.by_handle.get(&handle) {
-            Some(s) => (r.by_address.get(&s.address).and_then(|v| v.iter().find(|(h, _)| *h == handle)).map(|(_, old)| (s, old)), false),
-            None => (r.lingering.get(&handle).map(|(s, old)| (s, old)), true),
+        let (showing, released, position) = match r.by_handle.get(&handle) {
+            Some(s) => {
+                let slot = r.by_address.get(&s.address)
+                    .and_then(|v| v.iter().enumerate().find(|(_, (h, _))| *h == handle));
+                (slot.map(|(_, (_, old))| (s, old)), false, slot.map(|(i, _)| i))
+            }
+            None => (r.lingering.get(&handle).map(|(s, old)| (s, old)), true, None),
         };
-        let Some(new) = r.entries.get(&address).filter(|e| e.key == new_key).map(|e| e.hosted.clone()) else {
+        let Some(new) = entry.filter(|e| e.key == new_key).map(|e| &e.hosted) else {
             let released = released && showing.is_some();
             // (Kept on the released texture; else made null.)
             if !released {
-                r.show(handle, view, &texture);
+                r.forget_slot(handle);
             }
-            return (texture, Err(released));
+            return Some((texture, Err(released)));
         };
         let own = r.written.get(&handle) == Some(&key);
         // The record names the mip handle the slot shows: the same texture
@@ -2132,7 +2812,7 @@ pub(crate) fn hold(handle: u64, key: u64, view: &View, for_draw: bool) -> Hold {
         let same_mip_handle = |s: &Shown| s.address == address && crate::mips::is_handle(address);
         let class = match showing {
             None => SHOWED_NOTHING,
-            Some((_, old)) if Arc::ptr_eq(old, &new) => SHOWED_SAME,
+            Some((_, old)) if Arc::ptr_eq(old, new) => SHOWED_SAME,
             Some((s, _)) if !own && !same_mip_handle(s) => SHOWED_COPIED,
             Some((s, _)) if same_texture(&s.key, &s.view, &new_key, desc) => {
                 if s.address == address { SHOWED_IN_PLACE } else { SHOWED_MOVED }
@@ -2147,6 +2827,18 @@ pub(crate) fn hold(handle: u64, key: u64, view: &View, for_draw: bool) -> Hold {
             }
             Some(_) => SHOWED_OTHER,
         };
+        // Hosted::made is write-once. Compare the resolved words too:
+        // present may change before the forced refresh reaches this drain.
+        // An unready view still has work (including mips::needed).
+        if may_skip && class == SHOWED_SAME && !released && new.ready()
+            && let Some((shown, _)) = showing
+            && shown.address == address
+            && let Ok((_, words)) = &texture.texture
+            && shown.resolved == *words
+        {
+            return None;
+        }
+        let new = new.clone();
         if released && showing.is_some() {
             add(LINGER_MADE + usize::from(matches!(class, SHOWED_IN_PLACE | SHOWED_MOVED)), 1);
         }
@@ -2185,10 +2877,12 @@ pub(crate) fn hold(handle: u64, key: u64, view: &View, for_draw: bool) -> Hold {
         let early = if class == SHOWED_SAME { None } else { exposure(&new) };
         let keep = early.is_some() && matches!(class, SHOWED_IN_PLACE | SHOWED_MOVED | SHOWED_NOTHING);
         if !keep {
-            r.show(handle, view, &texture);
+            r.show(handle, view, &texture, position);
         }
-        (texture, Ok((new, class, early, keep, diag)))
-    });
+        Some((texture, Ok((new, class, early, keep, diag))))
+    }) else {
+        return Hold::Unchanged;
+    };
     let mut held = if HOLDING.load(Relaxed) > 0 { Some(held()) } else { None };
     let (new, class, early, keep, diag) = match found {
         Ok(found) => found,
@@ -2643,8 +3337,8 @@ pub(crate) fn handle_released(handle: u64) {
 /// the entry: it waits behind it ([`Registry`]'s `waiting`), and makings go
 /// on showing the entry's texture, whose copies are ahead of every list
 /// sent from here on, until the drain that sends the new texture's copies
-/// makes it the entry ([`handle_sent`]) and then the slots that show the
-/// handle again ([`slots_showing`]) under [`hold`], which keeps each on the
+/// makes it the entry ([`handles_sent`]) and then the slots that show the
+/// handle again ([`slots_showing_batch`]) under [`hold`], which keeps each on the
 /// old texture until the new one's copy runs before every list that can
 /// read it. A making on a bind or a copy shows the older texture too: the
 /// slot it writes is read by every list that names it, those of a
@@ -2694,44 +3388,95 @@ pub(crate) fn handle_shows(handle: u64, key: [u32; 14], first: u32, shape: Arc<S
     }
 }
 
-/// A drain sent `hosted`'s copies ahead of its submission's lists
-/// (`Host::mips_send`, after [`Hosted::set_sent`] and before it makes the
-/// slots showing `handle` again): if it waits behind the handle's entry
-/// ([`handle_shows`]), it is the entry from now on, and those that waited
-/// before it, exchanged earlier and never shown, are passed over. One
-/// that waits behind it stays, for the drain that sends it.
-pub(crate) fn handle_sent(handle: u64, hosted: &Arc<Hosted>) {
-    let made = with_registry(|r| {
-        let Some(waiting) = r.waiting.get_mut(&handle) else { return false };
-        let Some(at) = waiting.iter().position(|e| Arc::ptr_eq(&e.hosted, hosted)) else { return false };
-        let mut ahead: Vec<Entry> = waiting.drain(..=at).collect();
-        if waiting.is_empty() {
-            r.waiting.remove(&handle);
+/// Publish a drain's completed exchanges in queue order. Each handle
+/// advances only through the matching texture. Notify watchers outside
+/// the registry lock (larpcity/larp#5698).
+pub(crate) fn handles_sent(sent: &[(u64, Arc<Hosted>)]) {
+    if sent.is_empty() {
+        return;
+    }
+    let mut changed = with_registry(|r| {
+        // First publications and already-sent textures have no waiting
+        // entry. Nothing can join the queue while this lock is held.
+        let mut changed = Vec::with_capacity(sent.len().min(r.waiting.len()));
+        for (handle, hosted) in sent {
+            if r.waiting.is_empty() {
+                break;
+            }
+            if handle_sent_in(r, *handle, hosted) {
+                changed.push(*handle);
+            }
         }
-        let Some(entry) = ahead.pop() else { return false };
+        changed
+    });
+    // All exchanges above run in queue order under one registry lock.
+    // Only the final entry can be observed, even if a handle advanced
+    // several times. Keep first-notification order outside that lock.
+    distinct_handles(&mut changed, None);
+    crate::descriptor::stage::mips_changed(&changed);
+}
+
+fn handle_sent_in(r: &mut Registry, handle: u64, hosted: &Arc<Hosted>) -> bool {
+    let Some(waiting) = r.waiting.get_mut(&handle) else { return false };
+    let Some(at) = waiting.iter().position(|e| Arc::ptr_eq(&e.hosted, hosted)) else { return false };
+    // Take the matching entry directly from the drain. Avoid allocating
+    // a temporary Vec for every exchange (usually just the one entry).
+    let entry = {
+        let mut ahead = waiting.drain(..=at);
+        let Some(entry) = ahead.next_back() else { return false };
         add(HANDLE_PASSED, ahead.len() as u64);
         for e in ahead {
             e.hosted.leave();
         }
-        // (The handle's entry leaves only at its release, which takes
-        // those waiting with it.)
-        let Some(shown) = r.entries.get_mut(&handle) else {
-            entry.hosted.leave();
-            return false;
-        };
-        std::mem::replace(shown, entry).hosted.leave();
-        add(HANDLE_SENT, 1);
-        true
-    });
-    if made {
-        told(handle);
+        entry
+    };
+    if waiting.is_empty() {
+        r.waiting.remove(&handle);
     }
+    // (The handle's entry leaves only at its release, which takes
+    // those waiting with it.)
+    let Some(shown) = r.entries.get_mut(&handle) else {
+        entry.hosted.leave();
+        return false;
+    };
+    std::mem::replace(shown, entry).hosted.leave();
+    add(HANDLE_SENT, 1);
+    true
 }
 
-/// The title slots whose host slot shows a texture of the entry at
-/// `address` (a mip handle's, `crate::mips`).
-pub(crate) fn slots_showing(address: u64) -> Vec<u64> {
-    with_registry(|r| r.by_address.get(&address).map(|v| v.iter().map(|(h, _)| *h).collect()).unwrap_or_default())
+/// Collects every distinct title slot showing a texture at any of `addresses`,
+/// preserving first-seen order without repeating duplicate addresses or slots
+/// (larpcity/larp#5399).
+fn collect_slots_showing<T>(
+    addresses: &[u64],
+    by_address: &BTreeMap<u64, Vec<(u64, T)>>,
+) -> Vec<u64> {
+    let mut seen_addrs = crate::host::FastSet::default();
+    let mut seen_slots = crate::host::FastSet::default();
+    let mut out = Vec::new();
+    for &address in addresses {
+        if !seen_addrs.insert(address) {
+            continue;
+        }
+        if let Some(entries) = by_address.get(&address) {
+            for &(slot, _) in entries {
+                if seen_slots.insert(slot) {
+                    out.push(slot);
+                }
+            }
+        }
+    }
+    out
+}
+
+/// All distinct title slots whose host slot shows a texture at any of
+/// `addresses` (a mip handle's, `crate::mips`), gathered under one registry
+/// lock (larpcity/larp#5399).
+pub(crate) fn slots_showing_batch(addresses: &[u64]) -> Vec<u64> {
+    if addresses.is_empty() {
+        return Vec::new();
+    }
+    with_registry(|r| collect_slots_showing(addresses, &r.by_address))
 }
 
 /// `len` bytes of the upload memory the registry's copies are cut from: the
@@ -2777,19 +3522,20 @@ fn release(start: u64, len: u64, why: usize) -> u64 {
             // Before the memory goes: a read of it that has not ended is
             // thrown away (`read_late`), and none starts.
             let mut freed = 0;
-            if !q.uploads.is_empty() && end > q.min_upload_addr && start <= q.max_upload_addr {
-                for &(_, idx) in q.upload_index.range((start, 0)..(end, 0)).map(|(k, _)| k) {
-                    let p = &q.uploads[idx];
-                    let mut state = p.late.state();
-                    match std::mem::replace(&mut *state, Bytes::Dropped) {
-                        Bytes::Dropped => continue,
-                        Bytes::Read(_, bytes) => freed += bytes,
-                        Bytes::Waiting | Bytes::Reading => {}
+            for p in q.uploads.iter().filter(|p| (start..end).contains(&p.late.address)) {
+                let mut state = p.late.state();
+                *state = match *state {
+                    Bytes::Dropped | Bytes::Cancelled => continue,
+                    Bytes::Read(_, bytes) => {
+                        freed += bytes;
+                        Bytes::Dropped
                     }
-                    drop(state);
-                    p.late.settled.notify_all();
-                    add(DROPPED, 1);
-                }
+                    Bytes::Waiting => Bytes::Dropped,
+                    Bytes::Reading => Bytes::Cancelled,
+                };
+                drop(state);
+                p.late.settled.notify_all();
+                add(DROPPED, 1);
             }
             q.bytes = q.bytes.saturating_sub(freed);
             q.unbind.extend(unbind);
@@ -2812,6 +3558,7 @@ pub(crate) fn ours(at: usize, len: usize) {
             if hit.is_empty() {
                 return;
             }
+            let shards = texture_shards();
             with_queue(|q| {
                 for a in hit {
                     let Some(e) = r.entries.get(&a) else { continue };
@@ -2825,12 +3572,8 @@ pub(crate) fn ours(at: usize, len: usize) {
                         crate::frame::current(),
                         format!("write {start:#x}+{:#x}", end - start),
                     );
-                    e.hosted.queued.fetch_add(1, Relaxed);
-                    // (Read at the drain, after the write.)
-                    q.push_upload(Pending {
-                        late: Late::new(e.hosted.clone(), e.shape.clone(), a),
-                        frame: crate::frame::current(),
-                    });
+                    let late = Late::new(e.hosted.clone(), e.shape.clone(), a, ReadBy::DrainOnly);
+                    q.enqueue(late, crate::frame::current(), shards);
                 }
             });
         });
@@ -2952,14 +3695,14 @@ const KEPT_OPEN: u64 = 2;
 struct Objects {
     filled: BTreeMap<u64, Filled>,
     /// By resource.
-    fed: crate::host::FastMap<usize, Fed>,
+    fed: std::collections::HashMap<usize, Fed>,
     /// By resource: Maps not yet closed by an Unmap.
-    open: crate::host::FastMap<usize, Open>,
+    open: std::collections::HashMap<usize, Open>,
     /// Each video player's set at its last write-back.
-    last_set: crate::host::FastMap<usize, u32>,
+    last_set: std::collections::HashMap<usize, u32>,
     /// With diagnostics: what is known of each title texture, by resource.
     #[cfg(feature = "diagnostics")]
-    seen: crate::host::FastMap<usize, Seen>,
+    seen: std::collections::HashMap<usize, Seen>,
 }
 
 static OBJECTS: Mutex<Option<Objects>> = Mutex::new(None);
@@ -3308,6 +4051,7 @@ pub(crate) fn object_made(resource: crate::object::This, host: &Arc<crate::resou
         host: Some(host.clone()),
     };
     feed(memory as u64, vec![t], Fill::Made, &MADE_COUNTS, from);
+    crate::descriptor::stage::note_published();
 }
 
 /// Where one class of event counts its uploads: textures uploaded, their
@@ -3471,7 +4215,7 @@ fn feed_made(
             add(counts.bytes + kind, f.total);
             // Queued before the host copy is said fed: a list that finds it
             // fed is submitted after this upload's drain.
-            with_queue(|q| q.objects.push(ObjectUpload { host: host.clone(), buffer, copies }));
+            lock(&OBJECT_UPLOADS).push(ObjectUpload { host: host.clone(), buffer, copies });
             fed.push((resource, host));
         }
     });
@@ -3701,12 +4445,16 @@ fn fed_check(resource: crate::object::This) {
     add(CHECK_US, began.elapsed().as_micros() as u64);
 }
 
+// Object events already own their staged bytes. Their publication and
+// drain do not need the registry upload queue or its arena lock.
+static OBJECT_UPLOADS: Mutex<Vec<ObjectUpload>> = Mutex::new(Vec::new());
+
 /// The uploads into title texture objects' host copies that wait (`Host::
 /// object_send`, ahead of the submission's lists: their copy takes each
 /// texture from the layouts the lists submitted so far left it in and
 /// back).
 pub(crate) fn take_objects() -> Vec<ObjectUpload> {
-    with_queue(|q| std::mem::take(&mut q.objects))
+    std::mem::take(&mut *lock(&OBJECT_UPLOADS))
 }
 
 /// An upload a drain records.
@@ -3720,22 +4468,62 @@ pub(crate) struct Upload {
 unsafe impl Send for Upload {}
 
 impl Upload {
+    /// The upload memory it copies from, to hold until its submission
+    /// finished.
+    pub(crate) fn buffer(&self) -> Option<ID3D12Resource> {
+        self.from.as_ref().map(|(buffer, _, _)| buffer.clone())
+    }
+
     /// The upload buffer, and per subresource of the host texture the
     /// footprint of its bytes in it.
-    pub(crate) fn copies(&self) -> Option<(&ID3D12Resource, Vec<(u32, D3D12_PLACED_SUBRESOURCE_FOOTPRINT)>)> {
+    pub(crate) fn copies(&self) -> Option<(&ID3D12Resource, impl Iterator<Item = (u32, D3D12_PLACED_SUBRESOURCE_FOOTPRINT)> + '_)> {
         let (buffer, offset, shape) = self.from.as_ref()?;
         let f = shape.footprints.get()?.as_ref()?;
         let copies = f
             .parts
             .iter()
             .zip(&f.subresources)
-            .map(|(p, &sub)| {
+            .map(move |(p, &sub)| {
                 let mut footprint = p.footprint;
                 footprint.Offset += offset;
                 (sub, footprint)
-            })
-            .collect();
+            });
         Some((buffer, copies))
+    }
+}
+
+/// First occurrence in drain order. The small case needs no hash table.
+/// No slot or address is remembered across a drain or a publication.
+fn distinct_handles(first: &mut Vec<u64>, second: Option<&mut Vec<u64>>) {
+    let total = first.len() + second.as_ref().map_or(0, |v| v.len());
+    if total <= 1 {
+        return;
+    }
+    if second.as_ref().is_none_or(|v| v.is_empty()) && first.is_sorted() {
+        first.dedup();
+        return;
+    }
+    if total <= 8 {
+        let mut seen = [0; 8];
+        let mut n = 0;
+        let mut unique = |h: &u64| {
+            if seen[..n].contains(h) {
+                return false;
+            }
+            seen[n] = *h;
+            n += 1;
+            true
+        };
+        first.retain(&mut unique);
+        if let Some(second) = second {
+            second.retain(unique);
+        }
+        return;
+    }
+    let mut seen = crate::host::FastSet::with_capacity_and_hasher(total, Default::default());
+    first.retain(|&h| seen.insert(h));
+    if let Some(second) = second {
+        second.retain(|&h| seen.insert(h));
     }
 }
 
@@ -3747,6 +4535,16 @@ pub(crate) struct Drained {
     pub(crate) unbind: Vec<(u64, Arc<Hosted>)>,
     pub(crate) uploads: Vec<Upload>,
     pub(crate) mirrors: Vec<u64>,
+    /// Slots made again whatever their record (`LARP_FILLED_LEVELS`).
+    pub(crate) remakes: Vec<u64>,
+}
+
+fn distinct_drain_requests(mirrors: &mut Vec<u64>, remakes: &mut Vec<u64>) {
+    if remakes.is_empty() {
+        distinct_handles(mirrors, None);
+    } else {
+        distinct_handles(remakes, Some(mirrors));
+    }
 }
 
 /// What waits for the submission about to start (`Host::texture_send`):
@@ -3761,7 +4559,7 @@ pub(crate) fn take() -> Option<Drained> {
         if FRAME.swap(frame, Relaxed) != frame {
             settle(frame);
             check(frame);
-            mips::frame();
+            mips::frame(frame);
         }
     }
     #[cfg(feature = "diagnostics")]
@@ -3769,30 +4567,42 @@ pub(crate) fn take() -> Option<Drained> {
     // Every upload that waits has its bytes before it leaves the queue,
     // where a release of its memory still finds it: the drain reads those
     // the texture thread has not reached, and waits for the one it is in.
-    let (pending, mirrors, unbind) = loop {
-        let unread: Vec<Arc<Late>> = with_queue(|q| {
-            let unread = |p: &&Pending| matches!(*p.late.state(), Bytes::Waiting | Bytes::Reading);
-            q.uploads.iter().filter(unread).map(|p| p.late.clone()).collect()
-        });
-        for late in &unread {
-            read_late(late, true);
-        }
+    if filled_on() {
+        filled_watch();
+    }
+    let (pending, mut mirrors, unbind, mut remakes) = loop {
         let taken = with_queue(|q| {
-            if q.uploads.iter().any(|p| matches!(*p.late.state(), Bytes::Waiting | Bytes::Reading)) {
-                return None;
+            let unread: Vec<_> = q.uploads.iter()
+                .filter(|p| p.late.state().pending())
+                .map(|p| p.late.clone())
+                .collect();
+            if !unread.is_empty() {
+                return Err(unread);
             }
-            if q.uploads.is_empty() && q.mirrors.is_empty() && q.unbind.is_empty() {
-                return Some(None);
+            if q.uploads.is_empty() && q.mirrors.is_empty() && q.unbind.is_empty() && q.remakes.is_empty() {
+                return Ok(None);
             }
             q.bytes = 0;
-            Some(Some((q.take_uploads(), std::mem::take(&mut q.mirrors), std::mem::take(&mut q.unbind))))
+            Ok(Some((
+                std::mem::take(&mut q.uploads),
+                std::mem::take(&mut q.mirrors),
+                std::mem::take(&mut q.unbind),
+                std::mem::take(&mut q.remakes),
+            )))
         });
         match taken {
-            Some(taken) => break taken?,
-            None => continue,
+            Ok(taken) => break taken?,
+            Err(unread) => {
+                for late in &unread {
+                    read_late(late, true);
+                }
+            }
         }
     };
     add(DRAINS, 1);
+    // A forced level refresh takes precedence over a mirror of the same
+    // slot. Keep first-seen order within each group.
+    distinct_drain_requests(&mut mirrors, &mut remakes);
     let mut uploads = Vec::with_capacity(pending.len());
     #[cfg(feature = "diagnostics")]
     let now = crate::frame::current();
@@ -3814,7 +4624,7 @@ pub(crate) fn take() -> Option<Drained> {
     }
     #[cfg(feature = "diagnostics")]
     add(DRAIN_US, began.elapsed().as_micros() as u64);
-    Some(Drained { unbind, uploads, mirrors })
+    Some(Drained { unbind, uploads, mirrors, remakes })
 }
 
 /// The host state of the registry's textures after a drain.
@@ -4157,7 +4967,7 @@ mod at {
     pub(super) const EVENT_LOST: usize = 91;
     /// Mip handles' textures (`super::handle_shows`): exchanged while no
     /// drain had sent them, so waiting behind the handle's entry; made the
-    /// entry by the drain that sent them (`super::handle_sent`); passed
+    /// entry by the drain that sent them (`super::handles_sent`); passed
     /// over, never the entry (a later one made it first); makings judged on
     /// the entry's texture while one waited.
     pub(super) const HANDLE_WAITED: usize = 92;
@@ -4593,7 +5403,7 @@ pub(crate) fn report(frames: f64) {
 /// level count, as the title keeps them (more is finer; 0 none).
 #[cfg(feature = "diagnostics")]
 pub mod mips {
-    use std::collections::{HashMap, VecDeque};
+    use std::collections::{BTreeMap, HashMap, VecDeque};
     use std::sync::Mutex;
     use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 
@@ -4692,11 +5502,19 @@ pub mod mips {
         }
     }
 
-    static SLOTS: Mutex<Option<HashMap<u16, Slot>>> = Mutex::new(None);
+    #[derive(Default)]
+    struct Stats {
+        slots: HashMap<u16, Slot>,
+        jobs: JobWindow,
+    }
+
+    fn stats() -> std::sync::MutexGuard<'static, Stats> {
+        static STATS: std::sync::LazyLock<Mutex<Stats>> = std::sync::LazyLock::new(Default::default);
+        STATS.lock().unwrap_or_else(|e| e.into_inner())
+    }
 
     fn with_slot<R>(index: u16, f: impl FnOnce(&mut Slot) -> R) -> R {
-        let mut g = SLOTS.lock().unwrap_or_else(|e| e.into_inner());
-        f(g.get_or_insert_with(HashMap::new).entry(index).or_default())
+        f(stats().slots.entry(index).or_default())
     }
 
     /// Counts since the last line.
@@ -4712,6 +5530,10 @@ pub mod mips {
         AskRing,
         AskMore,
         AskFewer,
+        /// Add-entry outcomes where the target exceeded both pre-call counts.
+        AddedFiner,
+        AskPagesFiner,
+        AskRingFiner,
         /// `tex_mip_request_eligible_q`: calls; refusals unforced by the
         /// fresh-load limit, the entry limit, the page limit, one job per
         /// texture; refusals with force (one job per texture).
@@ -4721,6 +5543,10 @@ pub mod mips {
         RefusedPages,
         RefusedOneJob,
         RefusedForced,
+        /// Subset of the three job-limit refusals asking for more than
+        /// both queued and resident, split by the layer's pressure level.
+        FinerLimitLevelZero,
+        FinerLimitLevelRaised,
         /// Swap-ins: loads, drops, no change.
         Loads,
         Drops,
@@ -4762,58 +5588,251 @@ pub mod mips {
         C[n as usize].fetch_add(v, Relaxed);
     }
 
+    /// One title frame. The first drain can fall before or after the job
+    /// decisions. A frame without a drain has no stream-memory sample.
+    #[derive(Default)]
+    struct JobFrame {
+        fresh: bool,
+        entries: bool,
+        pages: bool,
+        ask_pages: bool,
+        ring: bool,
+        finer_refused: bool,
+        accepted_change: bool,
+        sampled: bool,
+        starved: bool,
+        pressure: bool,
+    }
+
+    #[derive(Default, Debug, PartialEq)]
+    struct JobFrames {
+        observed: u64,
+        sampled: u64,
+        starved: u64,
+        pressure: u64,
+        fresh: u64,
+        entries: u64,
+        pages: u64,
+        ask_pages: u64,
+        ring: u64,
+        affected: u64,
+        finer_refused: u64,
+        accepted_change: u64,
+        affected_with_change: u64,
+        affected_sampled: u64,
+        affected_starved: u64,
+        affected_pressure: u64,
+        longest_run: u64,
+    }
+
+    /// Decisions and drains can acquire the lock out of frame order. Keep
+    /// their flags by sampled frame until the report closes that frame.
+    #[derive(Default)]
+    struct JobWindow {
+        pending: BTreeMap<u64, JobFrame>,
+        first_unreported: u64,
+    }
+
+    impl JobWindow {
+        fn at(&mut self, frame: u64) -> Option<&mut JobFrame> {
+            if frame < self.first_unreported {
+                return None;
+            }
+            Some(self.pending.entry(frame).or_default())
+        }
+
+        fn ask(
+            &mut self,
+            frame: u64,
+            target: u8,
+            before: Option<(u8, u8)>,
+            outcome: u32,
+        ) -> Option<(N, Option<N>)> {
+            // A late attempt still counts, but cannot reopen a reported frame.
+            self.at(frame).unwrap_or(&mut JobFrame::default()).ask(target, before, outcome)
+        }
+
+        fn sample(&mut self, drain: u64, sampled_at: u64, starved: bool, pressure: bool) {
+            // A drain delayed before reading the globals no longer knows
+            // its frame's values. Waiting for the lock after reading is fine.
+            if drain != sampled_at {
+                return;
+            }
+            if let Some(f) = self.at(drain) {
+                f.sampled = true;
+                f.starved = starved;
+                f.pressure = pressure;
+            }
+        }
+
+        fn report(&mut self, now: u64) -> JobFrames {
+            self.first_unreported = self.first_unreported.max(now);
+            let open = self.pending.split_off(&now);
+            let completed = std::mem::replace(&mut self.pending, open);
+            let mut counts = JobFrames::default();
+            let mut run = 0;
+            let mut previous = None;
+            for (id, f) in completed {
+                if previous != id.checked_sub(1) {
+                    run = 0;
+                }
+                run = if counts.include(f) { run + 1 } else { 0 };
+                counts.longest_run = counts.longest_run.max(run);
+                previous = Some(id);
+            }
+            counts
+        }
+    }
+
+    impl JobFrames {
+        /// Count a completed frame and return whether it extends an affected run.
+        fn include(&mut self, f: JobFrame) -> bool {
+            let affected = f.fresh || f.entries || f.pages || f.ask_pages || f.ring;
+            let c = self;
+            c.observed += 1;
+            c.sampled += u64::from(f.sampled);
+            c.starved += u64::from(f.starved);
+            c.pressure += u64::from(f.pressure);
+            c.fresh += u64::from(f.fresh);
+            c.entries += u64::from(f.entries);
+            c.pages += u64::from(f.pages);
+            c.ask_pages += u64::from(f.ask_pages);
+            c.ring += u64::from(f.ring);
+            c.affected += u64::from(affected);
+            c.finer_refused += u64::from(f.finer_refused);
+            c.accepted_change += u64::from(f.accepted_change);
+            c.affected_with_change += u64::from(affected && f.accepted_change);
+            c.affected_sampled += u64::from(affected && f.sampled);
+            c.affected_starved += u64::from(affected && f.starved);
+            c.affected_pressure += u64::from(affected && f.pressure);
+            affected
+        }
+    }
+
+    fn finer_than_both(target: u8, before: Option<(u8, u8)>) -> bool {
+        before.is_some_and(|(queued, resident)| target > queued && target > resident)
+    }
+
+    impl JobFrame {
+        fn refused(&mut self, why: N, finer: bool) {
+            match why {
+                N::RefusedEntries => self.entries = true,
+                N::RefusedPages => self.pages = true,
+                N::RefusedFresh => self.fresh = true,
+                _ => return,
+            }
+            self.finer_refused |= finer;
+        }
+
+        /// A successful add is a queued change only when the old count is
+        /// known and different. It says nothing about a later swap-in.
+        fn ask(&mut self, target: u8, before: Option<(u8, u8)>, outcome: u32) -> Option<(N, Option<N>)> {
+            let finer = finer_than_both(target, before);
+            let (result, subset) = match outcome {
+                0 => {
+                    self.accepted_change |= before.is_some_and(|(queued, _)| target != queued);
+                    (N::Added, N::AddedFiner)
+                }
+                1 => {
+                    self.ask_pages = true;
+                    self.finer_refused |= finer;
+                    (N::AskPages, N::AskPagesFiner)
+                }
+                2 => {
+                    self.ring = true;
+                    self.finer_refused |= finer;
+                    (N::AskRing, N::AskRingFiner)
+                }
+                _ => return None,
+            };
+            Some((result, finer.then_some(subset)))
+        }
+    }
+
     /// `tex_mip_job_add_entry_q(job, texinfo, target, prio)` returned
-    /// `outcome`; `queued` is the slot's +13 byte before the call.
-    pub fn asked(texinfo: usize, target: u8, queued: u8, outcome: u32) {
+    /// `outcome`; `before` holds the queued and resident counts before the call.
+    pub fn asked(texinfo: usize, target: u8, before: Option<(u8, u8)>, outcome: u32) {
+        let frame = crate::frame::current();
+        // SAFETY: the title's texinfo, alive through its own call.
+        let index = unsafe { read::<u16>(texinfo + 6) };
+        let mut stats = stats();
+        stats.slots.entry(index).or_default().note(frame, '?', target);
         add(N::Asked, 1);
-        add(
-            match outcome {
-                0 => N::Added,
-                1 => N::AskPages,
-                _ => N::AskRing,
-            },
-            1,
-        );
+        if let Some((result, finer)) = stats.jobs.ask(frame, target, before, outcome) {
+            add(result, 1);
+            if let Some(subset) = finer {
+                add(subset, 1);
+            }
+        }
+        let Some((queued, _)) = before else { return };
         if target > queued {
             add(N::AskMore, 1);
         } else if target < queued {
             add(N::AskFewer, 1);
         }
-        // SAFETY: the title's texinfo, alive through its own call.
-        let index = unsafe { read::<u16>(texinfo + 6) };
-        let frame = crate::frame::current();
-        with_slot(index, |s| s.note(frame, '?', target));
     }
 
-    /// The slot's +13 byte (last queued), before `tex_mip_job_add_entry_q`.
-    pub fn queued(texinfo: usize) -> u8 {
-        let Some(at) = AT.get() else { return 0 };
+    /// The slot's +13 and +14 bytes (last queued and resident) before
+    /// `tex_mip_job_add_entry_q`. An unavailable slot has no known direction.
+    pub fn queued(texinfo: usize) -> Option<(u8, u8)> {
+        let at = AT.get()?;
         // SAFETY: the title's texinfo, alive through its own call.
         let index = unsafe { read::<u16>(texinfo + 6) };
-        slot(at, index).map_or(0, |s| s.2)
+        slot(at, index).map(|(_, _, queued, resident)| (queued, resident))
     }
 
     /// `tex_mip_request_eligible_q(class, slot, job, target, force)`
     /// returned `passed`.
     pub fn eligible(class: u32, index: u16, job: usize, target: u8, force: bool, passed: bool) {
-        add(N::Eligible, 1);
         if passed {
+            add(N::Eligible, 1);
             return;
         }
-        if force {
-            add(N::RefusedForced, 1);
+        let frame = crate::frame::current();
+        let (why, finer) = if force {
+            (N::RefusedForced, false)
+        } else if let Some(at) = AT.get() {
+            // SAFETY: the title's job, classes and limits, as the function
+            // read them (`MipCounts::eligible`).
+            let (counts, limits, n) = unsafe {
+                let job = |o: usize| read::<u32>(job + o);
+                let limits = [read::<u32>(at.limits), read::<u32>(at.limits + 4), read::<u32>(at.limits + 8)];
+                let n = (read::<u32>(at.classes + 56 * (class as usize & 0xFFF) + 4) >> 24) & 7;
+                ([job(0x90), job(0x70), job(0x74)], limits, n)
+            };
+            unforced_refusal(target, n, slot(at, index), counts, limits)
+        } else {
+            add(N::Eligible, 1);
             return;
-        }
-        let Some(at) = AT.get() else { return };
-        // SAFETY: the title's job, classes and limits, as the function
-        // read them (`MipCounts::eligible`).
-        let (fresh_n, entries, pages, limits, n) = unsafe {
-            let job = |o: usize| read::<u32>(job + o);
-            let limits = [read::<u32>(at.limits), read::<u32>(at.limits + 4), read::<u32>(at.limits + 8)];
-            let n = (read::<u32>(at.classes + 56 * (class as usize & 0xFFF) + 4) >> 24) & 7;
-            (job(0x90), job(0x70), job(0x74), limits, n)
         };
-        let requested = slot(at, index).map_or(0, |s| s.1);
+        // Sample at rejection, before waiting for the slot statistics.
+        let raised = finer && crate::cardmem::pressure_level() != 0;
+        // The report swaps these counters under the same lock. Keep each
+        // rejected check with its reason even if its frame has closed.
+        let mut stats = stats();
+        add(N::Eligible, 1);
+        add(why, 1);
+        if matches!(why, N::RefusedOneJob | N::RefusedForced) {
+            return;
+        }
+        if let Some(f) = stats.jobs.at(frame) {
+            f.refused(why, finer);
+        }
+        if finer {
+            add(if raised { N::FinerLimitLevelRaised } else { N::FinerLimitLevelZero }, 1);
+        }
+    }
+
+    /// Preserve the title's check order (MipCounts::eligible). Count attempts,
+    /// including retries, not unique textures or time until a visible swap.
+    fn unforced_refusal(
+        target: u8,
+        n: u32,
+        slot: Option<(usize, u8, u8, u8)>,
+        [fresh_n, entries, pages]: [u32; 3],
+        limits: [u32; 3],
+    ) -> (N, bool) {
+        let requested = slot.map_or(0, |s| s.1);
         let why = if (requested == 0 || n >= u32::from(target)) && fresh_n >= limits[0] {
             N::RefusedFresh
         } else if entries >= limits[1] {
@@ -4821,9 +5840,10 @@ pub mod mips {
         } else if pages > limits[2] {
             N::RefusedPages
         } else {
-            N::RefusedOneJob
+            return (N::RefusedOneJob, false);
         };
-        add(why, 1);
+        let finer = finer_than_both(target, slot.map(|(_, _, queued, resident)| (queued, resident)));
+        (why, finer)
     }
 
     /// `tex_mip_swap_in_levels(texinfo, entry)` returned: the slot's
@@ -4913,10 +5933,12 @@ pub mod mips {
 
     /// Once a frame (the frame's first drain of the texture events): the
     /// starved and pressure bytes and the frame step, sampled.
-    pub(crate) fn frame() {
+    pub(crate) fn frame(frame: u64) {
         let Some(at) = AT.get() else { return };
         // SAFETY: the title's globals.
         let (starved, pressure, step) = unsafe { (read::<u8>(at.starved), read::<u8>(at.pressure), read::<u32>(at.step)) };
+        let sampled_at = crate::frame::current();
+        stats().jobs.sample(frame, sampled_at, starved != 0, pressure != 0);
         add(N::Frames, 1);
         add(N::StarvedFrames, u64::from(starved != 0));
         add(N::PressureFrames, u64::from(pressure != 0));
@@ -4932,7 +5954,12 @@ pub mod mips {
     /// The lines, at each report.
     pub(crate) fn report(frames: f64) {
         let Some(at) = AT.get() else { return };
-        let c: [u64; N::Count as usize] = std::array::from_fn(|i| C[i].swap(0, Relaxed));
+        let (frame, jobs, c) = {
+            let mut stats = stats();
+            let frame = crate::frame::current();
+            let c: [u64; N::Count as usize] = std::array::from_fn(|i| C[i].swap(0, Relaxed));
+            (frame, stats.jobs.report(frame), c)
+        };
         let per = |n: N| c[n as usize] as f64 / frames;
         let step = [STEP[0].swap(u64::MAX, Relaxed), STEP[1].swap(0, Relaxed)];
         // SAFETY: the title's globals.
@@ -4948,8 +5975,8 @@ pub mod mips {
         };
         let mb = |b: u64| b as f64 / (1 << 20) as f64;
         let (changed, reversing, reversals, mut top) = {
-            let mut g = SLOTS.lock().unwrap_or_else(|e| e.into_inner());
-            let slots = g.get_or_insert_with(HashMap::new);
+            let mut stats = stats();
+            let slots = &mut stats.slots;
             let changed = slots.values().filter(|s| s.swaps > 0).count();
             let reversing = slots.values().filter(|s| s.reversals > 0).count();
             let reversals: u64 = slots.values().map(|s| u64::from(s.reversals)).sum();
@@ -4989,6 +6016,46 @@ pub mod mips {
             per(N::RefusedPages),
             per(N::RefusedOneJob),
             per(N::RefusedForced),
+        );
+        tracing::debug!(
+            frame,
+            presents = frames as u64,
+            eligibility_checks = c[N::Eligible as usize],
+            fresh = c[N::RefusedFresh as usize],
+            entries = c[N::RefusedEntries as usize],
+            pages = c[N::RefusedPages as usize],
+            finer_level_zero = c[N::FinerLimitLevelZero as usize],
+            finer_level_raised = c[N::FinerLimitLevelRaised as usize],
+            asked = c[N::Asked as usize],
+            added = c[N::Added as usize],
+            ask_pages = c[N::AskPages as usize],
+            ask_ring = c[N::AskRing as usize],
+            added_finer = c[N::AddedFiner as usize],
+            ask_pages_finer = c[N::AskPagesFiner as usize],
+            ask_ring_finer = c[N::AskRingFiner as usize],
+            "  mip job limits: eligibility refusals and add-entry outcomes since last report, \
+             finer than both queued and resident, eligibility subset by layer pressure level"
+        );
+        tracing::debug!(
+            before_frame = frame,
+            observed = jobs.observed,
+            sampled = jobs.sampled,
+            starved = jobs.starved,
+            pressure = jobs.pressure,
+            fresh = jobs.fresh,
+            entries = jobs.entries,
+            pages = jobs.pages,
+            ask_pages = jobs.ask_pages,
+            ask_ring = jobs.ring,
+            affected = jobs.affected,
+            longest_run = jobs.longest_run,
+            finer_refused = jobs.finer_refused,
+            accepted_change = jobs.accepted_change,
+            affected_with_change = jobs.affected_with_change,
+            affected_sampled = jobs.affected_sampled,
+            affected_starved = jobs.affected_starved,
+            affected_pressure = jobs.affected_pressure,
+            "  mip job frames: completed since last report, affected by any job limit or add-entry refusal"
         );
         // SAFETY: the title's globals.
         let (view, scales, bias) = unsafe {
@@ -5042,5 +6109,772 @@ pub mod mips {
                  levels; last events (+n load to n levels, -n drop, =n no change, ?n asked, @frame) {history}"
             );
         }
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::{JobFrame, JobFrames, JobWindow, N, unforced_refusal};
+
+        #[test]
+        fn job_frames_count_retries_once_and_correlate_only_within_the_frame() {
+            let mut jobs = JobWindow::default();
+            let first = jobs.at(10).unwrap();
+            first.refused(N::RefusedEntries, true);
+            first.refused(N::RefusedEntries, true);
+            first.refused(N::RefusedPages, false);
+            assert!(matches!(first.ask(4, Some((2, 3)), 1), Some((N::AskPages, Some(N::AskPagesFiner)))));
+            assert!(matches!(first.ask(3, Some((4, 4)), 0), Some((N::Added, None))));
+            first.sampled = true;
+            first.starved = true;
+            let next = jobs.at(11).unwrap();
+            next.refused(N::RefusedFresh, false);
+            assert!(matches!(next.ask(4, Some((3, 2)), 2), Some((N::AskRing, Some(N::AskRingFiner)))));
+            next.sampled = true;
+            next.pressure = true;
+            let clear = jobs.at(12).unwrap();
+            clear.refused(N::RefusedOneJob, false);
+            clear.sampled = true;
+            clear.starved = true;
+            assert!(matches!(clear.ask(4, Some((1, 2)), 0), Some((N::Added, Some(N::AddedFiner)))));
+            jobs.at(13).unwrap().refused(N::RefusedEntries, false);
+            let counts = jobs.report(14);
+            assert_eq!(counts, JobFrames {
+                observed: 4, sampled: 3, starved: 2, pressure: 1,
+                fresh: 1, entries: 2, pages: 1, ask_pages: 1, ring: 1,
+                affected: 3, finer_refused: 2, accepted_change: 2,
+                affected_with_change: 1, affected_sampled: 2, affected_starved: 1, affected_pressure: 1, longest_run: 2,
+            });
+        }
+
+        #[test]
+        fn job_frames_keep_the_open_frame_across_reports_and_break_runs_on_gaps() {
+            let mut jobs = JobWindow::default();
+            assert_eq!(jobs.report(0), JobFrames::default());
+            jobs.at(0).unwrap().refused(N::RefusedEntries, false);
+            jobs.at(1).unwrap().refused(N::RefusedPages, false);
+            assert_eq!(jobs.report(1), JobFrames {
+                observed: 1, entries: 1, affected: 1, longest_run: 1, ..Default::default()
+            });
+            assert_eq!(jobs.report(1), JobFrames::default());
+            assert!(matches!(jobs.ask(1, 3, None, 2), Some((N::AskRing, None))));
+            jobs.at(3).unwrap().refused(N::RefusedFresh, false);
+            assert_eq!(jobs.report(4), JobFrames {
+                observed: 2, pages: 1, ring: 1, fresh: 1, affected: 2, longest_run: 1, ..Default::default()
+            });
+            assert_eq!(jobs.report(5), JobFrames::default());
+        }
+
+        #[test]
+        fn job_frames_correlate_out_of_order_decisions_and_drains_by_sampled_frame() {
+            let mut jobs = JobWindow::default();
+            jobs.sample(10, 10, true, false);
+            assert!(matches!(jobs.ask(11, 4, Some((2, 3)), 0), Some((N::Added, Some(N::AddedFiner)))));
+            // Frame 10's refusal waited behind frame 11's successful add.
+            jobs.at(10).unwrap().refused(N::RefusedEntries, true);
+            jobs.at(12).unwrap().refused(N::RefusedPages, false);
+            // A valid sample can wait for the lock too.
+            jobs.sample(11, 11, false, true);
+            // This drain reached the globals only after its frame ended.
+            jobs.sample(12, 13, true, true);
+            assert_eq!(jobs.report(13), JobFrames {
+                observed: 3, sampled: 2, starved: 1, pressure: 1,
+                entries: 1, pages: 1, affected: 2, finer_refused: 1,
+                accepted_change: 1, affected_sampled: 1, affected_starved: 1,
+                longest_run: 1, ..Default::default()
+            });
+        }
+
+        #[test]
+        fn job_frames_never_reopen_reported_frames_or_move_late_events_forward() {
+            let mut jobs = JobWindow::default();
+            jobs.at(8).unwrap().refused(N::RefusedPages, false);
+            assert_eq!(jobs.report(9).affected, 1);
+            assert!(jobs.at(8).is_none());
+            jobs.sample(8, 8, true, true);
+            assert!(matches!(jobs.ask(9, 4, Some((2, 3)), 0), Some((N::Added, Some(N::AddedFiner)))));
+            // Classify the late attempt for the counters without attributing
+            // its refusal to the accepted change in frame 9.
+            assert!(matches!(jobs.ask(8, 4, Some((2, 3)), 2), Some((N::AskRing, Some(N::AskRingFiner)))));
+            assert_eq!(jobs.report(10), JobFrames {
+                observed: 1, accepted_change: 1, ..Default::default()
+            });
+        }
+
+        #[test]
+        fn job_frames_do_not_infer_direction_from_missing_or_unchanged_levels() {
+            let mut f = JobFrame::default();
+            for before in [None, Some((4, 3)), Some((3, 4)), Some((5, 1))] {
+                assert!(matches!(f.ask(4, before, 1), Some((N::AskPages, None))));
+            }
+            assert!(matches!(f.ask(4, None, 0), Some((N::Added, None))));
+            assert!(matches!(f.ask(4, Some((4, 2)), 0), Some((N::Added, None))));
+            assert!(f.ask(4, Some((1, 1)), 3).is_none());
+            assert!(!f.finer_refused && !f.accepted_change && !f.ring);
+        }
+
+        #[test]
+        fn finer_refusals_follow_job_limit_order_and_strict_page_boundary() {
+            let refusal = |requested, n, counts| {
+                unforced_refusal(4, n, Some((0, requested, 2, 3)), counts, [2, 8, 16])
+            };
+            assert!(matches!(refusal(0, 1, [2, 8, 17]), (N::RefusedFresh, true)));
+            assert!(matches!(refusal(3, 4, [2, 8, 17]), (N::RefusedFresh, true)));
+            assert!(matches!(refusal(3, 1, [2, 8, 17]), (N::RefusedEntries, true)));
+            assert!(matches!(refusal(3, 1, [2, 7, 17]), (N::RefusedPages, true)));
+            assert!(matches!(refusal(3, 1, [2, 7, 16]), (N::RefusedOneJob, false)));
+        }
+
+        #[test]
+        fn finer_refusals_require_a_known_slot_below_target_on_both_counts() {
+            let refusal = |slot| unforced_refusal(4, 1, slot, [0, 8, 0], [2, 8, 16]);
+            assert!(matches!(refusal(Some((0, 4, 0, 0))), (N::RefusedEntries, true)));
+            for slot in [None, Some((0, 4, 4, 3)), Some((0, 4, 3, 4)), Some((0, 4, 5, 5))] {
+                assert!(matches!(refusal(slot), (N::RefusedEntries, false)));
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod registry_tests {
+    use super::*;
+
+    #[test]
+    fn texture_reader_sizing_and_routing() {
+        assert_eq!(texture_threads(12, None), 2);
+        // <=16 logical threads keep two readers (`mips::pool_workers`).
+        assert_eq!(texture_threads(16, None), 2);
+        assert_eq!(texture_threads(18, None), 3);
+        assert_eq!(texture_threads(12, Some(" 1 ")), 1);
+        assert_eq!(texture_threads(12, Some("8")), 8);
+        for invalid in ["0", "9", "bogus"] {
+            assert_eq!(texture_threads(12, Some(invalid)), 2);
+        }
+        assert_eq!(shard_index(u64::MAX, 0), 0);
+        assert_eq!(shard_index(u64::MAX, 8), 1);
+        for count in 1..=8 {
+            for page in [0, 0x1000, 0x1000_0000, 1 << 48, u64::MAX & !0xfff] {
+                let index = shard_index(page, count);
+                assert!(index < count);
+                assert_eq!(shard_index(page + 0xfff, count), index);
+            }
+        }
+    }
+
+    #[test]
+    fn texture_shards_spread_aligned_addresses_across_available_readers() {
+        for expected in [
+            &[10, 6][..],
+            &[6, 5, 5],
+            &[6, 2, 4, 4],
+            &[0, 1, 2, 2, 6, 1, 2, 2],
+        ] {
+            let mut hits = vec![0; expected.len()];
+            for i in 0..16 {
+                hits[shard_index(0x1000_0000 + i * 0x1_0000, expected.len())] += 1;
+            }
+            assert_eq!(hits, expected);
+        }
+    }
+
+    #[test]
+    fn texture_shards_read_in_address_order_even_with_collisions() {
+        let key = [3, 0, 0, 0, 64, 0, 64, 0x10001, 28, 1, 0, 1, 0, 0];
+        let shape = Arc::new(make_shape(&key, 0, true).unwrap());
+        let hosted = Hosted::for_compaction_test(0);
+        let shards = [Arc::new(Shard::default()), Arc::new(Shard::default())];
+        let (a, b, c) = (0x1000_0000, 0x1001_0000, 0x1006_0000);
+        let events = [a, b, c, a, b, a]
+            .map(|address| Late::new(hosted.clone(), shape.clone(), address, ReadBy::Either));
+        let mut queue = Queue::default();
+        for late in &events {
+            queue.enqueue(late.clone(), 0, &shards);
+        }
+        assert_eq!(queue.uploads.len(), events.len());
+        for (pending, event) in queue.uploads.iter().zip(&events) {
+            assert!(Arc::ptr_eq(&pending.late, event));
+        }
+        // Drain the second shard first. Same-address events and collisions
+        // both retain their original order, independently of the first.
+        for (index, expected) in [(1, &[0, 2, 3, 5][..]), (0, &[1, 4][..])] {
+            assert_eq!(lock(&shards[index].waiting).len(), expected.len());
+            for &i in expected {
+                assert!(Arc::ptr_eq(&shards[index].pop(), &events[i]));
+            }
+        }
+    }
+
+    #[test]
+    fn texture_queue_keeps_drain_fallback_for_empty_and_partial_pools() {
+        let key = [3, 0, 0, 0, 64, 0, 64, 0x10001, 28, 1, 0, 1, 0, 0];
+        let shape = Arc::new(make_shape(&key, 0, true).unwrap());
+        for count in [0, 3] {
+            let shards: Vec<_> = (0..count).map(|_| Arc::new(Shard::default())).collect();
+            let mut queue = Queue::default();
+            let hosted = Hosted::for_compaction_test(0);
+            for i in 0..16 {
+                let address = 0x1000_0000 + i * 0x1_0000;
+                let late = Late::new(hosted.clone(), shape.clone(), address, ReadBy::Either);
+                queue.enqueue(late, 0, &shards);
+            }
+            assert_eq!(hosted.queued.load(Relaxed), 16);
+            assert_eq!(queue.uploads.len(), 16);
+            for pending in queue.uploads {
+                let late = pending.late;
+                if count != 0 {
+                    let shard = &shards[shard_index(late.address, count)];
+                    assert!(!lock(&shard.waiting).is_empty());
+                    assert!(Arc::ptr_eq(&shard.pop(), &late));
+                }
+                late.read_with(true, || Bytes::Read(None, 0));
+                assert!(matches!(*late.state(), Bytes::Read(..)));
+            }
+            assert!(shards.iter().all(|s| lock(&s.waiting).is_empty()));
+        }
+    }
+
+    #[test]
+    fn texture_worker_panic_hands_back_to_drain_and_cancelled_read_is_discarded() {
+        use std::sync::mpsc::sync_channel;
+        use std::time::Duration;
+
+        const LIMIT: Duration = Duration::from_secs(5);
+        let key = [3, 0, 0, 0, 64, 0, 64, 0x10001, 28, 1, 0, 1, 0, 0];
+        let shape = Arc::new(make_shape(&key, 0, true).unwrap());
+        for cancel in [false, true] {
+            let hosted = Hosted::for_compaction_test(0);
+            let late = Late::new(hosted, shape.clone(), 0x1000, ReadBy::Either);
+            let event = late.clone();
+            let (started, reading) = sync_channel(1);
+            let (resume, go) = sync_channel(1);
+            let (done, finished) = sync_channel(1);
+            let worker = std::thread::spawn(move || {
+                event.read_with(false, || {
+                    started.send(()).unwrap();
+                    go.recv_timeout(LIMIT).unwrap();
+                    if !cancel {
+                        panic!("simulated reader failure");
+                    }
+                    Bytes::Read(None, 0)
+                });
+                done.send(()).unwrap();
+            });
+            reading.recv_timeout(LIMIT).unwrap();
+            assert!(matches!(*late.state(), Bytes::Reading));
+            if cancel {
+                *late.state() = Bytes::Cancelled;
+            }
+            resume.send(()).unwrap();
+            if !cancel {
+                let (state, _) = late
+                    .settled
+                    .wait_timeout_while(late.state(), LIMIT, |s| matches!(s, Bytes::Reading))
+                    .unwrap();
+                assert!(matches!(*state, Bytes::Waiting));
+                drop(state);
+                late.read_with(true, || Bytes::Read(None, 0));
+            }
+            finished.recv_timeout(LIMIT).unwrap();
+            worker.join().unwrap();
+            assert!(matches!(
+                (cancel, &*late.state()),
+                (true, Bytes::Dropped) | (false, Bytes::Read(..))
+            ));
+        }
+    }
+
+    #[test]
+    fn ours_blocks_same_address_placed_until_the_drain_publishes() {
+        use std::sync::mpsc::{self, RecvTimeoutError};
+        use std::time::Duration;
+
+        const LIMIT: Duration = Duration::from_secs(5);
+        let key = [3, 0, 0, 0, 64, 0, 64, 0x70001, 28, 1, 0, 1, 0, 0];
+        let hosted = Hosted::for_compaction_test(0);
+        let event = |level, read_by| {
+            Late::new(hosted.clone(), Arc::new(make_shape(&key, level, true).unwrap()), 0x1000, read_by)
+        };
+        let mut queue = Queue::default();
+        let shards = [Arc::new(Shard::default())];
+        queue.enqueue(event(2, ReadBy::DrainOnly), 0, &shards); // ours
+        queue.enqueue(event(1, ReadBy::Either), 0, &shards); // placed
+        let ours = &queue.uploads[0].late;
+        let placed = &queue.uploads[1].late;
+        assert_eq!(lock(&shards[0].waiting).len(), 2);
+
+        let (arrived, started) = mpsc::sync_channel(0);
+        let (published, result) = mpsc::channel();
+        let worker = std::thread::spawn(move || {
+            for i in 0..2 {
+                let late = shards[0].pop();
+                if i == 0 {
+                    arrived.send(()).unwrap();
+                }
+                late.read_with(false, || {
+                    published.send(late.hosted.read_for_copy(late.address, &late.shape, 0)).unwrap();
+                    Bytes::Read(None, 0)
+                });
+            }
+        });
+        started.recv_timeout(LIMIT).unwrap();
+        assert_eq!(result.recv_timeout(Duration::from_millis(50)), Err(RecvTimeoutError::Timeout));
+        assert!(matches!(*ours.state(), Bytes::Waiting));
+        ours.read_with(true, || {
+            assert!(matches!(*placed.state(), Bytes::Waiting));
+            assert_eq!(hosted.read_for_copy(ours.address, &ours.shape, 0), NEVER_READ);
+            Bytes::Read(None, 0)
+        });
+        assert_eq!(result.recv_timeout(LIMIT).unwrap(), 2);
+        worker.join().unwrap();
+        assert_eq!(hosted.present.load(Relaxed), 1);
+    }
+
+    #[test]
+    fn drain_and_shard_publish_same_address_reads_in_fifo_order() {
+        use std::sync::mpsc::{self, RecvTimeoutError};
+        use std::time::Duration;
+
+        const LIMIT: Duration = Duration::from_secs(5);
+        let key = [3, 0, 0, 0, 64, 0, 64, 0x70001, 28, 1, 0, 1, 0, 0];
+        for deferred in [false, true] {
+            let hosted = Hosted::for_compaction_test(0);
+            let event = |level| {
+                Late::new(hosted.clone(), Arc::new(make_shape(&key, level, true).unwrap()), 0x1000, ReadBy::Either)
+            };
+            let (first, second) = (event(2), event(1));
+            let shard = Shard::default();
+            shard.push(first.clone());
+            shard.push(second.clone());
+            let (go, ready) = mpsc::channel();
+            let (arrived, started) = mpsc::sync_channel(0);
+            let (published, result) = mpsc::channel();
+            let worker = std::thread::spawn(move || {
+                let older = shard.pop();
+                if deferred {
+                    older.read_with(false, || {
+                        arrived.send(()).unwrap();
+                        Bytes::Waiting
+                    });
+                } else {
+                    ready.recv_timeout(LIMIT).unwrap();
+                    arrived.send(()).unwrap();
+                    read_late(&older, false);
+                }
+                let newer = shard.pop();
+                let mut before = None;
+                newer.read_with(false, || {
+                    before = Some(newer.hosted.read_for_copy(newer.address, &newer.shape, 0));
+                    Bytes::Read(None, 0)
+                });
+                published.send(before).unwrap();
+            });
+            // Either the drain claimed the read first, or the worker had
+            // to hand it back because the upload bound was reached.
+            if deferred {
+                started.recv_timeout(LIMIT).unwrap();
+            }
+            first.read_with(true, || {
+                if !deferred {
+                    go.send(()).unwrap();
+                    started.recv_timeout(LIMIT).unwrap();
+                }
+                assert_eq!(result.recv_timeout(Duration::from_millis(50)), Err(RecvTimeoutError::Timeout));
+                assert!(matches!(*first.state(), Bytes::Reading));
+                assert_eq!(hosted.read_for_copy(first.address, &first.shape, 0), NEVER_READ);
+                Bytes::Read(None, 0)
+            });
+            assert_eq!(result.recv_timeout(LIMIT).unwrap(), Some(2));
+            assert!(matches!(*first.state(), Bytes::Read(..)));
+            assert!(matches!(*second.state(), Bytes::Read(..)));
+            assert_eq!(hosted.present.load(Relaxed), 1);
+            worker.join().unwrap();
+        }
+    }
+
+    #[test]
+    fn sent_advances_only_through_a_matching_texture_and_releases_each_predecessor() {
+        let mut registry = Registry::default();
+        let handle = crate::mips::HANDLE | (1 << 24) | 17;
+        // One linear RGBA8 level, no host resource or device required.
+        let key = [3, 0, 0, 0, 64, 0, 64, 0x10001, 28, 1, 0, 1, 0, 0];
+        let shape = Arc::new(make_shape(&key, 0, true).unwrap());
+        let make = || Arc::new(Hosted::described(Default::default(), key, MIP_HANDLE));
+        let entry = |hosted: &Arc<Hosted>, serial| {
+            hosted.enter();
+            Entry {
+                key, first: 0, serial, kind: LEVELS, shape: shape.clone(), hosted: hosted.clone(),
+                hash: None, frame: 0,
+                #[cfg(feature = "diagnostics")]
+                chain: Default::default(),
+            }
+        };
+        let (old, passed, shown, later) = (make(), make(), make(), make());
+        registry.entries.insert(handle, entry(&old, 1));
+        registry.waiting.insert(handle, vec![entry(&passed, 2), entry(&shown, 3), entry(&later, 4)]);
+        assert!(!handle_sent_in(&mut registry, handle, &make()));
+        assert_eq!(registry.entries[&handle].serial, 1);
+        assert_eq!(registry.waiting[&handle].len(), 3);
+        assert!(handle_sent_in(&mut registry, handle, &shown));
+        assert_eq!(registry.entries[&handle].serial, 3);
+        assert_eq!(registry.waiting[&handle].len(), 1);
+        assert!(old.left.load(Relaxed) && passed.left.load(Relaxed));
+        assert!(!shown.left.load(Relaxed) && !later.left.load(Relaxed));
+        assert!(!handle_sent_in(&mut registry, handle, &passed));
+        assert!(handle_sent_in(&mut registry, handle, &later));
+        assert_eq!(registry.entries[&handle].serial, 4);
+        assert!(registry.waiting.is_empty());
+        assert!(shown.left.load(Relaxed));
+        assert!(!later.left.load(Relaxed));
+        registry.remove_entry(handle);
+        assert!(later.left.load(Relaxed));
+    }
+
+    #[test]
+    fn unchanged_view_stays_coarse_until_the_matching_fine_texture_drains() {
+        let mut registry = Registry::default();
+        let handle = crate::mips::HANDLE | (1 << 24) | 18;
+        // Seven linear RGBA8 levels. The same 2D view requests levels 1..7 throughout.
+        let key = [3, 0, 0, 0, 64, 0, 64, 0x70001, 28, 1, 0, 1, 0, 0];
+        let mut desc = [0; 16];
+        desc[0] = 28;
+        desc[1] = 4;
+        desc[4] = 1;
+        desc[5] = 6;
+        desc[10] = handle as u32;
+        desc[11] = (handle >> 32) as u32;
+        let view = View::Placed(false, key, desc);
+        let entry = |first, serial| {
+            let shape = Arc::new(make_shape(&key, first, true).unwrap());
+            let hosted = Arc::new(Hosted::described(Default::default(), shape.desc, MIP_HANDLE));
+            hosted.enter();
+            Entry {
+                key, first, serial, kind: LEVELS, shape, hosted, hash: None, frame: 0,
+                #[cfg(feature = "diagnostics")]
+                chain: Default::default(),
+            }
+        };
+        let visible = |r: &Registry, expected: &Arc<Hosted>, first: u32, count: u32| {
+            let found = find(r, &view);
+            let (texture, words) = found.texture.unwrap();
+            assert!(Arc::ptr_eq(&texture, expected));
+            // Both host textures start at mip zero, but at different title levels.
+            let base = r.entries[&handle].shape.base;
+            assert_eq!((base + crate::resource::first_mip(&words), words[5]), (first, count));
+            assert_eq!(found.clamped, first != desc[4]);
+        };
+
+        let old = entry(3, 1);
+        let coarse = old.hosted.clone();
+        coarse.set_sent(1);
+        registry.entries.insert(handle, old);
+        visible(&registry, &coarse, 3, 4);
+
+        // Seed handle_shows' waiting state without touching the shared registry or watchers.
+        let pending = entry(1, 2);
+        let fine = pending.hosted.clone();
+        registry.waiting.insert(handle, vec![pending]);
+        visible(&registry, &coarse, 3, 4);
+
+        let unrelated = Arc::new(Hosted::described(Default::default(), fine.title, MIP_HANDLE));
+        unrelated.set_sent(2);
+        assert!(!handle_sent_in(&mut registry, handle, &unrelated));
+        visible(&registry, &coarse, 3, 4);
+
+        fine.set_sent(3);
+        visible(&registry, &coarse, 3, 4);
+        assert!(handle_sent_in(&mut registry, handle, &fine));
+        visible(&registry, &fine, 1, 6);
+        registry.remove_entry(handle);
+    }
+
+    #[test]
+    fn showed_same_with_matching_key_returns_unchanged_without_rotating_or_remaking() {
+        let address = crate::mips::HANDLE | (1 << 24) | 0x4b4;
+        let slots = [0u64; 8];
+        let slot = slots.as_ptr() as u64;
+        let other = slot + 32;
+        let key = [3, 0, 0, 0, 64, 0, 64, 0x70001, 28, 1, 0, 1, 0, 0];
+        let mut desc = [0; 16];
+        desc[..6].copy_from_slice(&[28, 4, 5768, 0, 0, 7]);
+        desc[10] = address as u32;
+        desc[11] = (address >> 32) as u32;
+        let view = View::Placed(false, key, desc);
+        let insert = |r: &mut Registry| {
+            let shape = Arc::new(make_shape(&key, 0, true).unwrap());
+            let hosted = Arc::new(Hosted::described(Default::default(), shape.desc, MIP_HANDLE));
+            hosted.enter();
+            hosted.set_sent(1);
+            assert!(r.entries.insert(address, Entry {
+                key, first: 0, serial: 1, kind: LEVELS, shape, hosted, hash: None, frame: 0,
+                #[cfg(feature = "diagnostics")]
+                chain: Default::default(),
+            }).is_none());
+        };
+        let record = 1 << 32 | 42;
+        let drain = |same_key, force_level_refresh| {
+            hold(slot, record, &view, HoldFor::Drain { same_key, force_level_refresh })
+        };
+        with_registry(|r| {
+            insert(r);
+            let found = find(r, &view);
+            r.show(slot, &view, &found, None);
+            r.show(other, &view, &found, None);
+        });
+        let order = || with_registry(|r| collect_slots_showing(&[address], &r.by_address));
+        assert!(matches!(drain(true, false), Hold::Unchanged));
+        assert_eq!(order(), [slot, other]);
+        assert!(matches!(drain(true, true), Hold::Make(..)));
+        assert_eq!(order(), [other, slot]);
+        assert!(matches!(drain(false, false), Hold::Make(..)));
+
+        // The same record and resource can resolve to different mip words.
+        with_registry(|r| r.by_handle.get_mut(&slot).unwrap().resolved[4] = 2);
+        assert!(matches!(drain(true, false), Hold::Make(..)));
+        let hosted = with_registry(|r| r.entries[&address].hosted.clone());
+        hosted.ready.store(false, Relaxed);
+        assert!(matches!(drain(true, false), Hold::Make(..)));
+        hosted.set_sent(1);
+        held().insert(slot, Held {
+            key: record, hosted, started: 0, frame: 0, due: false, nothing: false,
+        });
+        HOLDING.fetch_add(1, Relaxed);
+        assert!(matches!(drain(true, false), Hold::Keep));
+        held().get_mut(&slot).unwrap().due = true;
+        assert!(matches!(drain(true, false), Hold::Make(..)));
+        assert!(!held().contains_key(&slot));
+
+        with_registry(|r| {
+            let shown = r.by_handle.remove(&slot).unwrap();
+            let (_, old) = r.by_address.get_mut(&address).unwrap().pop().unwrap();
+            r.lingering.insert(slot, (shown, old));
+        });
+        assert!(matches!(drain(true, false), Hold::Make(..)));
+        with_registry(|r| {
+            r.remove_entry(address);
+            insert(r);
+        });
+        assert!(matches!(drain(true, false), Hold::Make(..)));
+        with_registry(|r| {
+            r.forget_slot(slot);
+            r.forget_slot(other);
+            r.remove_entry(address);
+        });
+    }
+
+    #[test]
+    fn rebind_updates_the_resource_and_view_without_losing_other_slots() {
+        let mut registry = Registry::default();
+        let make = || Arc::new(Hosted::described(Default::default(), [0; 14], MIP_HANDLE));
+        let (first, second) = (make(), make());
+        let show = |r: &mut Registry, slot, address, level, hosted: &Arc<Hosted>| {
+            let mut desc = [0; 16];
+            desc[10] = address;
+            desc[4] = level;
+            let view = View::Placed(false, [0; 14], desc);
+            let found = Found { texture: Ok((hosted.clone(), [0; 10])), miss: None, clamped: false };
+            let position = r.by_address.get(&u64::from(address)).and_then(|v| v.iter().position(|(h, _)| *h == slot));
+            r.show(slot, &view, &found, position);
+        };
+        show(&mut registry, 1, 4096, 0, &first);
+        show(&mut registry, 1, 4096, 1, &second);
+        assert_eq!(registry.by_handle[&1].view[4], 1);
+        assert_eq!(registry.by_address[&4096].len(), 1);
+        assert!(Arc::ptr_eq(&registry.by_address[&4096][0].1, &second));
+        assert_eq!(Arc::strong_count(&first), 1);
+        show(&mut registry, 2, 4096, 0, &first);
+        show(&mut registry, 1, 4096, 2, &first);
+        assert_eq!(registry.by_handle[&1].view[4], 2);
+        assert_eq!(collect_slots_showing(&[4096], &registry.by_address), [2, 1]);
+        assert!(Arc::ptr_eq(&registry.by_address[&4096][1].1, &first));
+        assert_eq!(Arc::strong_count(&second), 1);
+        show(&mut registry, 1, 8192, 0, &first);
+        assert_eq!(registry.by_address[&4096][0].0, 2);
+        assert_eq!(registry.by_address[&8192][0].0, 1);
+        registry.forget_slot(1);
+        assert!(!registry.by_address.contains_key(&8192));
+        assert_eq!(registry.by_handle.len(), 1);
+    }
+}
+
+#[cfg(test)]
+mod slots_showing_batch_tests {
+    use std::collections::BTreeMap;
+
+    use super::{collect_slots_showing, distinct_handles};
+
+    #[test]
+    fn drain_requests_are_distinct_in_first_seen_order_only_within_one_drain() {
+        let mut mirrors = vec![5, 2, 5, 3];
+        let mut remakes = vec![2, 7, 3, 7];
+        super::distinct_drain_requests(&mut mirrors, &mut remakes);
+        assert_eq!(mirrors, [5]);
+        assert_eq!(remakes, [2, 7, 3]);
+
+        let mut ordered = vec![0, 0, 4, 6, 6, 8];
+        distinct_handles(&mut ordered, None);
+        assert_eq!(ordered, [0, 4, 6, 8]);
+
+        let mut next = vec![7, 5, 7];
+        distinct_handles(&mut next, None);
+        assert_eq!(next, [7, 5]);
+
+        let mut burst = (0..6904).map(|i| i % 2048).collect::<Vec<u64>>();
+        let mut more = vec![2047, 3072, 0, 4096, 3072];
+        distinct_handles(&mut burst, Some(&mut more));
+        assert!(burst.into_iter().eq(0..2048));
+        assert_eq!(more, [3072, 4096]);
+    }
+
+    #[test]
+    fn collects_distinct_slots_across_addresses_and_skips_duplicates() {
+        let mut by_address: BTreeMap<u64, Vec<(u64, ())>> = BTreeMap::new();
+        by_address.insert(0x1000, vec![(11, ()), (12, ())]);
+        by_address.insert(0x2000, vec![(12, ()), (13, ())]);
+        by_address.insert(0x3000, vec![(14, ())]);
+
+        // Duplicate address 0x1000 and shared slot 12 are each emitted once,
+        // preserving first-seen order; missing address 0x9999 is ignored.
+        // (larpcity/larp#5399)
+        let slots = collect_slots_showing(&[0x1000, 0x9999, 0x2000, 0x1000], &by_address);
+        assert_eq!(slots, vec![11, 12, 13]);
+        assert!(collect_slots_showing(&[], &by_address).is_empty());
+    }
+}
+
+#[cfg(test)]
+mod filled_tests {
+    use super::shown_from_levels;
+    use super::{NEVER_READ, NONE_THERE, WATCH_MOST, Watches, first_complete, make_shape, retry_needed};
+
+    #[test]
+    fn every_permanent_watch_including_late_tail_is_polled_within_one_rotation() {
+        // A linear texture whose coarse levels arrive ahead of the top mip.
+        let key = [3, 0, 0, 0, 1024, 0, 1024, 0x70001, 28, 1, 0, 1, 0, 0];
+        let shape = make_shape(&key, 0, false).unwrap();
+        let coarse = shape.layout.bytes_from(1);
+        let present = first_complete(&shape, |at, len| at + len <= coarse);
+        assert_eq!(present, 1);
+        assert!(!retry_needed(NEVER_READ, 0, || unreachable!()));
+        assert!(!retry_needed(present, 1, || unreachable!()));
+        for n in [257usize, 513] {
+            let mut watches = Watches::new();
+            for i in 1..=n as u64 {
+                watches.arm(i, i);
+            }
+            for late in [false, true] {
+                let mut seen = std::collections::BTreeSet::new();
+                let mut retries = Vec::new();
+                for _ in 0..n.div_ceil(WATCH_MOST) {
+                    let batch = watches.batch();
+                    let unique: std::collections::BTreeSet<_> = batch.iter().map(|p| p.0).collect();
+                    assert_eq!((unique.len(), batch.len()), (WATCH_MOST, WATCH_MOST));
+                    for (address, _) in batch {
+                        seen.insert(address);
+                        let bytes = if late && address == n as u64 { shape.layout.size } else { coarse };
+                        if retry_needed(present, 0, || first_complete(&shape, |at, len| at + len <= bytes)) {
+                            retries.push(address);
+                            assert_ne!(shown_from_levels(0, present, 7), shown_from_levels(0, 0, 7));
+                        }
+                    }
+                }
+                assert_eq!(seen.len(), n);
+                assert_eq!(retries.contains(&(n as u64)), late);
+                assert!(retries.iter().all(|&a| a == n as u64));
+            }
+        }
+    }
+
+    #[test]
+    fn cancellation_replacement_and_rearm_survive_stale_completion() {
+        let mut watches = Watches::new();
+        watches.arm(0, 1);
+        watches.arm(u64::MAX, 2);
+        let batch = watches.batch();
+        assert_eq!(batch.len(), 2);
+        watches.finish(0, batch[0].1);
+        assert!(!watches.entries.contains_key(&0));
+        watches.arm(0, 3);
+        watches.arm(u64::MAX, 2);
+        for (address, old) in batch {
+            watches.finish(address, old);
+        }
+        assert_eq!(watches.entries[&0].serial, 3);
+        assert_eq!(watches.entries[&u64::MAX].serial, 2);
+        assert_eq!(watches.batch().len(), 2);
+    }
+
+    #[test]
+    fn rearm_if_advances_matching_watch_without_overwriting_newer_arm() {
+        let mut watches = Watches::new();
+        watches.arm(0x1000, 1);
+        let original = watches.batch()[0].1;
+        // Same-entry serial bump: rearm_if advances serial and generation.
+        watches.rearm_if(0x1000, original, 2);
+        let updated = watches.entries[&0x1000];
+        assert_eq!(updated.serial, 2);
+        assert_ne!(updated.generation, original.generation);
+        // Stale finish from the earlier batch does not drop the re-armed watch.
+        watches.finish(0x1000, original);
+        assert_eq!(watches.entries.get(&0x1000), Some(&updated));
+        // If a newer arm arrives, a stale rearm_if leaves it untouched.
+        watches.arm(0x1000, 5);
+        let newer = watches.entries[&0x1000];
+        watches.rearm_if(0x1000, updated, 3);
+        assert_eq!(watches.entries.get(&0x1000), Some(&newer));
+    }
+
+    #[test]
+    fn views_start_at_the_first_level_with_bytes() {
+        // All there, or not read yet: the levels the view holds.
+        assert_eq!(shown_from_levels(0, 0, 12), 0);
+        assert_eq!(shown_from_levels(2, NEVER_READ, 12), 2);
+        // Not even the smallest level: as before (nothing coarser to show).
+        assert_eq!(shown_from_levels(2, NONE_THERE, 12), 2);
+        // Finer levels lacking: from the first one with bytes.
+        assert_eq!(shown_from_levels(0, 3, 12), 3);
+        assert_eq!(shown_from_levels(2, 11, 12), 11);
+        // Past the host texture's levels: as before.
+        assert_eq!(shown_from_levels(2, 12, 12), 2);
+    }
+}
+
+#[cfg(test)]
+mod arena_tests {
+    use super::{ARENA, SPARES, Short, ahead, short};
+
+    #[test]
+    fn dedicated_uploads_bypass_an_in_progress_arena() {
+        use super::{OWN_UPLOAD, Queue, Want};
+        let mut q = Queue { making: true, ..Queue::default() };
+        assert!(matches!(q.cut(OWN_UPLOAD, None), Err(Want::Arena)));
+        let len = OWN_UPLOAD + 1;
+        assert!(matches!(q.cut(len, None), Err(Want::Own(n)) if n == len));
+        assert!(q.making);
+    }
+
+    #[test]
+    fn a_cut_short_of_room_takes_a_spare_then_waits_then_makes() {
+        // A spare first, whoever is making.
+        assert_eq!(short(1, false, false), Short::Spare);
+        assert_eq!(short(2, true, true), Short::Spare);
+        // No spare and another making one: wait for it.
+        assert_eq!(short(0, true, false), Short::Wait);
+        // Nobody making, or waited out: make it.
+        assert_eq!(short(0, false, false), Short::Make);
+        assert_eq!(short(0, true, true), Short::Make);
+    }
+
+    #[test]
+    fn early_ahead_asks_at_a_quarter_and_tops_the_spares_up() {
+        assert!(!ahead(None, 0, false), "the first arena is the first cut's");
+        assert!(!ahead(Some(0), 0, false));
+        assert!(!ahead(Some(ARENA / 4), 0, false));
+        assert!(ahead(Some(ARENA / 4 + 512), 0, false), "past a quarter");
+        // A spare short of the target is made again at once, however little
+        // of the current arena is cut (a spare was just installed).
+        assert!(ahead(Some(0), SPARES - 1, false));
+        assert!(!ahead(Some(ARENA), SPARES, false), "spares full");
+        assert!(!ahead(Some(ARENA), 0, true), "one is being made");
+        assert!(!ahead(Some(0), SPARES - 1, true), "one is being made");
     }
 }

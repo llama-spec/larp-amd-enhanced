@@ -1,9 +1,7 @@
-//! Startup hardware & driver health advisor for `larp`.
+//! Startup hardware & memory health advisor for `larp`.
 //!
 //! Checks (read-only, sub-millisecond, no admin required):
-//! 1. Whether an NVIDIA GPU still has the default 512 MiB shader heap (`0x001ABC0F`),
-//!    which can cause `0x887A0005` Device Lost crashes.
-//! 2. Whether desktop RAM is running below its SMBIOS rated speed (XMP/EXPO off).
+//! - Whether desktop RAM is running below its SMBIOS rated speed (XMP/EXPO off).
 //!
 //! Set `LARP_NO_ADVISOR=1` to silence.
 
@@ -13,21 +11,10 @@ pub fn check() {
         return;
     }
 
-    // 1. NVIDIA shader heap check
-    let own = std::env::current_exe()
-        .ok()
-        .and_then(|p| p.file_name().map(|n| n.to_string_lossy().into_owned()))
-        .unwrap_or_else(|| "larp.exe".to_owned());
-    if let Some(heap_mb) = crate::nvprofile::query_heap_mb(&own) {
-        if heap_mb.is_none_or(|mb| mb < 1024) {
-            eprintln!("{}", larp_core::i18n::text("advisor.nv_heap_warn"));
-            eprintln!("{}", larp_core::i18n::text("advisor.nv_heap_fix"));
-        }
-    }
-
-    // 2. SMBIOS Type 17 RAM speed vs rated speed check (XMP/EXPO off detection)
     if let Some((configured, rated)) = check_ram_below_rated() {
-        eprintln!("{}", larp_core::i18n::format("advisor.ram_below_rated", &[&configured, &rated]));
+        eprintln!(
+            "advisor        RAM is running at {configured} MT/s (rated {rated} MT/s) — enabling XMP/EXPO in BIOS can improve CPU frame times and 1% lows."
+        );
     }
 }
 
@@ -41,12 +28,7 @@ pub fn check() {}
 fn check_ram_below_rated() -> Option<(u16, u16)> {
     const RSMB: u32 = u32::from_be_bytes(*b"RSMB");
     unsafe extern "system" {
-        fn GetSystemFirmwareTable(
-            provider: u32,
-            id: u32,
-            buf: *mut u8,
-            size: u32,
-        ) -> u32;
+        fn GetSystemFirmwareTable(provider: u32, id: u32, buf: *mut u8, size: u32) -> u32;
     }
     let size = unsafe { GetSystemFirmwareTable(RSMB, 0, std::ptr::null_mut(), 0) };
     if !(16..=4 * 1024 * 1024).contains(&size) {
@@ -93,7 +75,6 @@ fn parse_smbios_ram_below_rated(data: &[u8]) -> Option<(u16, u16)> {
                 });
             }
         }
-        // Advance past formatted area + double-NUL string section.
         let mut j = i + len;
         let mut terminated = false;
         while j + 1 < data.len() {
@@ -135,14 +116,11 @@ mod tests {
     #[test]
     fn detects_xmp_off_and_picks_slowest_populated_dimm() {
         let mut table = Vec::new();
-        // Type 0 header with a string section before Type 17 entries.
         table.extend_from_slice(&[0, 8, 0, 0, 0, 0, 0, 0]);
         table.extend_from_slice(b"BIOS\0\0");
-        // Populated DIMM at rated speed (3200/3200): no warning.
         table.extend_from_slice(&type17(16384, 3200, 3200, b"DIMM_A1\0"));
         assert_eq!(parse_smbios_ram_below_rated(&table), None);
 
-        // Add two underclocked DIMMs: 2666/3600 and 2133/3200 -> reports slowest (2133, 3200).
         table.extend_from_slice(&type17(16384, 3600, 2666, b"DIMM_A2\0"));
         table.extend_from_slice(&type17(16384, 3200, 2133, b"DIMM_B2\0"));
         assert_eq!(parse_smbios_ram_below_rated(&table), Some((2133, 3200)));
@@ -169,7 +147,6 @@ mod tests {
         assert_eq!(parse_smbios_ram_below_rated(&[]), None);
         assert_eq!(parse_smbios_ram_below_rated(&[17, 2, 0, 0]), None);
         assert_eq!(parse_smbios_ram_below_rated(&[17, 0x28, 0, 0, 0, 0]), None);
-        // Valid Type 17 header without double-NUL terminator terminates cleanly.
         let mut unterminated = type17(16384, 3200, 2133, &[]);
         unterminated.pop();
         assert_eq!(parse_smbios_ram_below_rated(&unterminated), Some((2133, 3200)));

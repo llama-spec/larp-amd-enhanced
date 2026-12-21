@@ -1,5 +1,15 @@
 /target
 **/*.rs.bk
 *.log
+*.dmp
+*.rar
+*.zip
 /shader-dump
 /HANDOFF.md
+/data
+/cache
+/logs
+/launcher/dist
+/launcher/node_modules
+/launcher/src-tauri/target
+/launcher/src-tauri/gen

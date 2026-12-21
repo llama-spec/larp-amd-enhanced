@@ -12,6 +12,16 @@ pub fn set_main_image(base: usize) {
     MAIN_IMAGE_BASE.store(base, Ordering::Release);
 }
 
+/// The `SizeOfImage` of the image mapped at `base` (from larpcity/larp#1525).
+pub(crate) fn image_size(base: usize) -> usize {
+    // SAFETY: a mapped image keeps its headers: `e_lfanew` at 0x3c, and the
+    // 64-bit optional header's `SizeOfImage` at NT headers + 0x50.
+    unsafe {
+        let nt = base + ((base + 0x3c) as *const u32).read_unaligned() as usize;
+        ((nt + 0x50) as *const u32).read_unaligned() as usize
+    }
+}
+
 pub fn main_image() -> Option<usize> {
     match MAIN_IMAGE_BASE.load(Ordering::Acquire) {
         0 => None,
@@ -181,105 +191,83 @@ pub fn title() -> Title {
         .unwrap_or_default()
 }
 
-/// Gives the process the console's millisecond timers. Titles pace
-/// themselves with short waits (the title's audio mixer sleeps
-/// about 4 ms per 5.3 ms block) and cannot tune the timer on the console;
-/// a desktop process waits in 15.6 ms ticks unless it asks for finer ones,
-/// and Windows 11 drops that request while the window is hidden unless the
-/// process opts out. Process-wide, for the whole run.
-/// Default sub-millisecond Windows timer tick (500 us) requested via
-/// `NtSetTimerResolution`, reducing short-wait wake jitter on title threads.
-const DEFAULT_TIMER_RES_US: u32 = 500;
-
-/// Parses `LARP_TIMER_RES_US` into 100 ns units for `NtSetTimerResolution`.
-/// Defaults to [`DEFAULT_TIMER_RES_US`] (500 us); set `0`/`off` to disable.
-/// Non-zero values are clamped to `500..=1000` us.
-fn parse_timer_res_100ns(raw: Option<&str>) -> Option<u32> {
-    let Some(raw) = raw else {
-        return Some(DEFAULT_TIMER_RES_US * 10);
-    };
-    let trimmed = raw.trim();
-    if trimmed.is_empty()
-        || trimmed == "0"
-        || trimmed.eq_ignore_ascii_case("off")
-        || trimmed.eq_ignore_ascii_case("false")
-    {
-        return None;
-    }
-    let us = trimmed.parse::<u32>().ok()?;
-    if us == 0 {
-        return None;
-    }
-    Some(us.clamp(500, 1000) * 10)
-}
-
-fn requested_timer_res_100ns() -> Option<u32> {
-    let raw = std::env::var("LARP_TIMER_RES_US").ok();
-    parse_timer_res_100ns(raw.as_deref())
-}
-
+/// Titles pace themselves with short waits (about 4 ms per 5.3 ms mixer
+/// block). Keep millisecond timers even when the window is occluded.
 pub fn use_console_timers() {
     use windows_sys::Win32::Media::timeBeginPeriod;
-    use windows_sys::Win32::System::LibraryLoader::{GetModuleHandleA, GetProcAddress};
+
+    disable_ecoqos();
+    // SAFETY: process-wide timer resolution request.
+    unsafe {
+        timeBeginPeriod(1);
+    }
+}
+
+/// LARP_DISABLE_ECOQOS=0 leaves execution speed to Windows while retaining
+/// the timer request. Supply the entire control mask in one process update.
+fn disable_ecoqos() {
+    let setting = std::env::var("LARP_DISABLE_ECOQOS").ok();
+    configure_throttling(setting.as_deref(), set_power_throttling);
+}
+
+fn configure_throttling(setting: Option<&str>, mut apply: impl FnMut(u32) -> bool) {
+    use windows_sys::Win32::System::Threading::{
+        PROCESS_POWER_THROTTLING_EXECUTION_SPEED as SPEED,
+        PROCESS_POWER_THROTTLING_IGNORE_TIMER_RESOLUTION as TIMER,
+    };
+    if setting.map(str::trim) == Some("0") {
+        apply(TIMER);
+    } else if !apply(SPEED | TIMER) {
+        // If the combined update is rejected, apply each opt-out independently
+        // so the 1 ms mixer timer opt-out is never dropped silently.
+        apply(SPEED);
+        apply(TIMER);
+    }
+}
+
+fn set_power_throttling(mask: u32) -> bool {
     use windows_sys::Win32::System::Threading::{
         GetCurrentProcess, PROCESS_POWER_THROTTLING_CURRENT_VERSION,
-        PROCESS_POWER_THROTTLING_EXECUTION_SPEED,
-        PROCESS_POWER_THROTTLING_IGNORE_TIMER_RESOLUTION, PROCESS_POWER_THROTTLING_STATE,
-        ProcessPowerThrottling, SetProcessInformation,
+        PROCESS_POWER_THROTTLING_STATE, ProcessPowerThrottling, SetProcessInformation,
     };
-    let desired_100ns = requested_timer_res_100ns();
-    // Always opt out of Windows 11 EcoQoS / execution-speed throttling as well as
-    // timer-resolution throttling so background/worker threads never drop into
-    // efficiency-throttled clocks on dual-CCD CPUs.
-    let control =
-        PROCESS_POWER_THROTTLING_IGNORE_TIMER_RESOLUTION | PROCESS_POWER_THROTTLING_EXECUTION_SPEED;
     let keep = PROCESS_POWER_THROTTLING_STATE {
         Version: PROCESS_POWER_THROTTLING_CURRENT_VERSION,
-        ControlMask: control,
+        ControlMask: mask,
         StateMask: 0,
     };
-    // SAFETY: plain process settings; `keep` outlives the call.
-    unsafe {
+    // SAFETY: the current process pseudo-handle and state are valid for this call.
+    let ok = unsafe {
         SetProcessInformation(
             GetCurrentProcess(),
             ProcessPowerThrottling,
             (&raw const keep).cast(),
             size_of_val(&keep) as u32,
-        );
-        timeBeginPeriod(1);
-        if let Some(desired) = desired_100ns {
-            type NtSetTimerResolutionFn = unsafe extern "system" fn(u32, u8, *mut u32) -> i32;
-            let ntdll = GetModuleHandleA(c"ntdll.dll".as_ptr().cast());
-            if !ntdll.is_null()
-                && let Some(proc) = GetProcAddress(ntdll, c"NtSetTimerResolution".as_ptr().cast())
-            {
-                let set_res: NtSetTimerResolutionFn = std::mem::transmute(proc);
-                let mut current = 0u32;
-                let status = set_res(desired, 1, &mut current);
-                tracing::info!(
-                    requested_us = desired / 10,
-                    actual_us = current / 10,
-                    status = format_args!("{status:#x}"),
-                    "timers: NtSetTimerResolution requested (LARP_TIMER_RES_US)"
-                );
-            }
-        }
+        )
+    };
+    if ok == 0 {
+        let error = std::io::Error::last_os_error();
+        tracing::debug!(mask, %error, "could not set process power throttling");
     }
+    ok != 0
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn timer_res_defaults_to_500_us_and_respects_disable_and_clamp() {
-        assert_eq!(parse_timer_res_100ns(None), Some(5000));
-        assert_eq!(parse_timer_res_100ns(Some("0")), None);
-        assert_eq!(parse_timer_res_100ns(Some("off")), None);
-        assert_eq!(parse_timer_res_100ns(Some("")), None);
-        assert_eq!(parse_timer_res_100ns(Some("250")), Some(5000));
-        assert_eq!(parse_timer_res_100ns(Some("750")), Some(7500));
-        assert_eq!(parse_timer_res_100ns(Some("2000")), Some(10_000));
-        assert_eq!(parse_timer_res_100ns(Some("bad")), None);
-    }
+#[test]
+fn ecoqos_opt_out_preserves_timers_and_handles_older_windows() {
+    use windows_sys::Win32::System::Threading::{
+        PROCESS_POWER_THROTTLING_EXECUTION_SPEED as SPEED,
+        PROCESS_POWER_THROTTLING_IGNORE_TIMER_RESOLUTION as TIMER,
+    };
+    let masks = |setting, success| {
+        let mut calls = Vec::new();
+        configure_throttling(setting, |mask| {
+            calls.push(mask);
+            success
+        });
+        calls
+    };
+    assert_eq!(masks(None, true), [SPEED | TIMER]);
+    assert_eq!(masks(Some("1"), false), [SPEED | TIMER, SPEED, TIMER]);
+    assert_eq!(masks(Some(" 0 "), true), [TIMER]);
+    assert_eq!(masks(Some("0"), false), [TIMER]);
 }

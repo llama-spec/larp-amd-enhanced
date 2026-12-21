@@ -13,140 +13,7 @@
 //! A reader of the trace finds the frames by "the title's present".
 
 use std::cell::RefCell;
-use std::sync::OnceLock;
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::Instant;
 use larp_tracy::Zone;
-
-const PLACE_COUNT: usize = 26;
-static PLACE_US: [AtomicU64; PLACE_COUNT] = [const { AtomicU64::new(0) }; PLACE_COUNT];
-static PLACE_CALLS: [AtomicU64; PLACE_COUNT] = [const { AtomicU64::new(0) }; PLACE_COUNT];
-
-const SUB_COUNT: usize = 24;
-static SUB_US: [AtomicU64; SUB_COUNT] = [const { AtomicU64::new(0) }; SUB_COUNT];
-static SUB_CALLS: [AtomicU64; SUB_COUNT] = [const { AtomicU64::new(0) }; SUB_COUNT];
-const SUB_NAMES: [&str; SUB_COUNT] = [
-    "mips_take", "tex_rec", "tex_mirror", "copy_send", "sparse_send", "readback_up",
-    "copy_trim", "copy_open", "copy_rec", "copy_exec",
-    "mips_rec", "mips_remake", "tex_take", "tex_prep", "tex_mirrors", "tex_linger",
-    "open_uses", "tex_join", "tex_work",
-    "tex_make", "tex_gwait", "tex_list", "tex_close", "tex_after",
-];
-
-pub(crate) const SUB_MIPS_TAKE: usize = 0;
-pub(crate) const SUB_TEX_REC: usize = 1;
-pub(crate) const SUB_TEX_MIRROR: usize = 2;
-pub(crate) const SUB_COPY_SEND: usize = 3;
-pub(crate) const SUB_SPARSE_SEND: usize = 4;
-pub(crate) const SUB_READBACK_UP: usize = 5;
-pub(crate) const SUB_COPY_TRIM: usize = 6;
-pub(crate) const SUB_COPY_OPEN: usize = 7;
-pub(crate) const SUB_COPY_REC: usize = 8;
-pub(crate) const SUB_COPY_EXEC: usize = 9;
-pub(crate) const SUB_MIPS_REC: usize = 10;
-pub(crate) const SUB_MIPS_REMAKE: usize = 11;
-pub(crate) const SUB_TEX_TAKE: usize = 12;
-pub(crate) const SUB_TEX_PREP: usize = 13;
-pub(crate) const SUB_TEX_MIRRORS: usize = 14;
-pub(crate) const SUB_TEX_LINGER: usize = 15;
-/// The submitting thread drains its lists' open uses (`Host::drain_open_uses`).
-pub(crate) const SUB_OPEN_USES: usize = 16;
-/// The submitting thread waits for the `larp-texsend` thread.
-pub(crate) const SUB_TEX_JOIN: usize = 17;
-/// The `larp-texsend` thread's whole `texture_send`.
-pub(crate) const SUB_TEX_WORK: usize = 18;
-/// `Host::texture_send`: host textures made for the drain.
-pub(crate) const SUB_TEX_MAKE: usize = 19;
-/// `Host::texture_send`: the graphics queue put behind compute flights.
-pub(crate) const SUB_TEX_GWAIT: usize = 20;
-/// `Host::texture_send`: a small list taken.
-pub(crate) const SUB_TEX_LIST: usize = 21;
-/// `Host::texture_send`: the list closed.
-pub(crate) const SUB_TEX_CLOSE: usize = 22;
-/// `Host::texture_send`: what follows the list (sent marks, keeping, retiring).
-pub(crate) const SUB_TEX_AFTER: usize = 23;
-
-pub(crate) struct SubGuard(Option<(usize, Instant)>);
-
-#[inline]
-pub(crate) fn sub(idx: usize) -> SubGuard {
-    SubGuard(profile_on().then(|| (idx, Instant::now())))
-}
-
-impl Drop for SubGuard {
-    #[inline]
-    fn drop(&mut self) {
-        if let Some((idx, started)) = self.0.take() {
-            SUB_US[idx].fetch_add(started.elapsed().as_micros() as u64, Ordering::Relaxed);
-            SUB_CALLS[idx].fetch_add(1, Ordering::Relaxed);
-        }
-    }
-}
-
-#[inline]
-pub(crate) fn profile_on() -> bool {
-    static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| {
-        std::env::var_os("LARP_SUBMIT_PROFILE")
-            .is_some_and(|v| v == "1" || v.eq_ignore_ascii_case("on"))
-    })
-}
-
-const PLACE_NAMES: [&str; PLACE_COUNT] = [
-    "lock", "plan", "blocked", "sweep", "begin", "ask_once", "steps", "preludes",
-    "flush", "snapshots", "pieces_send", "texture_send", "small_send", "card_before",
-    "execute", "after", "sync", "queue", "join", "most", "land", "release",
-    "present", "signal", "wait", "frame_wait",
-];
-
-thread_local! {
-    static PROF_STAGE: RefCell<Option<(usize, Instant)>> = const { RefCell::new(None) };
-}
-
-#[inline]
-fn prof_end() {
-    if let Some((idx, started)) = PROF_STAGE.with(|s| s.take()) {
-        PLACE_US[idx].fetch_add(started.elapsed().as_micros() as u64, Ordering::Relaxed);
-        PLACE_CALLS[idx].fetch_add(1, Ordering::Relaxed);
-    }
-}
-
-pub(crate) fn report(frames: f64) {
-    if !profile_on() || frames <= 0.0 {
-        return;
-    }
-    let mut parts: Vec<(f64, String)> = Vec::new();
-    for i in 0..PLACE_COUNT {
-        let us = PLACE_US[i].swap(0, Ordering::Relaxed);
-        let calls = PLACE_CALLS[i].swap(0, Ordering::Relaxed);
-        if us > 0 {
-            let ms = us as f64 / 1000.0 / frames;
-            if ms >= 0.01 {
-                parts.push((ms, format!("{} {:.2}ms ({:.1})", PLACE_NAMES[i], ms, calls as f64 / frames)));
-            }
-        }
-    }
-    parts.sort_by(|a, b| b.0.total_cmp(&a.0));
-    let summary: Vec<String> = parts.into_iter().map(|(_, s)| s).collect();
-    let mut sub_parts: Vec<(f64, String)> = Vec::new();
-    for i in 0..SUB_COUNT {
-        let us = SUB_US[i].swap(0, Ordering::Relaxed);
-        let calls = SUB_CALLS[i].swap(0, Ordering::Relaxed);
-        if us > 0 {
-            let ms = us as f64 / 1000.0 / frames;
-            if ms >= 0.01 {
-                sub_parts.push((ms, format!("{} {:.2}ms ({:.1})", SUB_NAMES[i], ms, calls as f64 / frames)));
-            }
-        }
-    }
-    sub_parts.sort_by(|a, b| b.0.total_cmp(&a.0));
-    let sub_summary: Vec<String> = sub_parts.into_iter().map(|(_, s)| s).collect();
-    if sub_summary.is_empty() {
-        tracing::info!("submit profile (LARP_SUBMIT_PROFILE): {}", summary.join("; "));
-    } else {
-        tracing::info!("submit profile (LARP_SUBMIT_PROFILE): {} || sub: {}", summary.join("; "), sub_summary.join("; "));
-    }
-}
 
 /// A place or stage that has a zone.
 #[derive(Clone, Copy)]
@@ -262,51 +129,30 @@ fn of(place: Place) -> Zone {
 pub(crate) struct Opened {
     zone: Option<Zone>,
     outer: Option<Zone>,
-    prof_outer: Option<(usize, Instant)>,
-    prof_active: bool,
 }
 
 /// In `place` until the guard goes.
 pub(crate) fn enter(place: Place) -> Opened {
-    let prof_active = profile_on();
-    let prof_outer = if prof_active {
-        let prev = PROF_STAGE.with(|s| s.replace(Some((place as usize, Instant::now()))));
-        prev
-    } else {
-        None
-    };
     if !larp_tracy::ON {
-        return Opened { zone: None, outer: None, prof_outer, prof_active };
+        return Opened { zone: None, outer: None };
     }
     let zone = of(place);
     let outer = STAGE.with(|s| s.take());
-    Opened { zone: Some(zone), outer, prof_outer, prof_active }
+    Opened { zone: Some(zone), outer }
 }
 
 /// `Host::submit` until the guard goes: its first stage is the lock.
 pub(crate) fn submission() -> Opened {
-    let prof_active = profile_on();
-    let prof_outer = if prof_active {
-        PROF_STAGE.with(|s| s.replace(Some((Place::Lock as usize, Instant::now()))))
-    } else {
-        None
-    };
     if !larp_tracy::ON {
-        return Opened { zone: None, outer: None, prof_outer, prof_active };
+        return Opened { zone: None, outer: None };
     }
     let zone = larp_tracy::zone!("submission");
     let outer = STAGE.with(|s| s.replace(Some(of(Place::Lock))));
-    Opened { zone: Some(zone), outer, prof_outer, prof_active }
+    Opened { zone: Some(zone), outer }
 }
 
 impl Drop for Opened {
     fn drop(&mut self) {
-        if self.prof_active {
-            prof_end();
-            if let Some((idx, _)) = self.prof_outer.take() {
-                PROF_STAGE.with(|s| *s.borrow_mut() = Some((idx, Instant::now())));
-            }
-        }
         if !larp_tracy::ON {
             return;
         }
@@ -321,10 +167,6 @@ impl Drop for Opened {
 
 /// The next stage of a submission (or the next part of a place).
 pub(crate) fn to(place: Place) {
-    if profile_on() {
-        prof_end();
-        PROF_STAGE.with(|s| *s.borrow_mut() = Some((place as usize, Instant::now())));
-    }
     if !larp_tracy::ON {
         return;
     }

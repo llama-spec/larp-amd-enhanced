@@ -1484,7 +1484,7 @@ fn read_back(ring: &ID3D12Resource, reads: &[(u64, u64, PathBuf, Option<[u32; 5]
     let Some(host) = crate::host::host() else { return 0 };
     let mut saver = lock(&SAVER);
     if saver.is_none() {
-        let list = host.new_closed_list().ok();
+        let list = host.new_closed_list_for(false).ok();
         let staging = buffer(D3D12_HEAP_TYPE_READBACK, STAGING, D3D12_RESOURCE_STATE_COPY_DEST);
         if let (Some(list), Some(staging)) = (list, staging) {
             *saver = Some(Saver { list, staging });
@@ -1524,6 +1524,7 @@ fn read_back(ring: &ID3D12Resource, reads: &[(u64, u64, PathBuf, Option<[u32; 5]
             at.push(offset);
             offset += r.1;
         }
+        s.list.note_gpu_work();
         s.list.close();
         host.execute(&[&s.list]);
         let mut data = std::ptr::null_mut();

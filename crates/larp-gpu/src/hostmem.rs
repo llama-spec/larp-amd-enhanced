@@ -85,6 +85,8 @@ pub(crate) enum Pool {
     FrameGen,
     /// The sharpening pass's copy of the upscaled picture (`crate::sharpen`).
     Sharpen,
+    /// Ray Reconstruction's guide textures (`crate::rr`).
+    RayReconstruction,
     /// Upload and staging memory the CPU fills for the card to read.
     Upload,
     /// Memory the card writes for the CPU to read: read-back buffers,
@@ -100,7 +102,7 @@ pub(crate) enum Pool {
 }
 
 /// Every pool, in [`Pool`]'s order.
-pub(crate) const POOLS: [Pool; 13] = [
+pub(crate) const POOLS: [Pool; 14] = [
     Pool::Streamed,
     Pool::Textures,
     Pool::Copies,
@@ -110,6 +112,7 @@ pub(crate) const POOLS: [Pool; 13] = [
     Pool::Bind,
     Pool::FrameGen,
     Pool::Sharpen,
+    Pool::RayReconstruction,
     Pool::Upload,
     Pool::ReadBack,
     Pool::Diagnostics,
@@ -120,22 +123,22 @@ const N: usize = POOLS.len();
 impl Pool {
     /// Its name in the log line and on the panel (20 characters at most).
     pub(crate) fn name(self) -> &'static str {
-        let (key, fallback) = match self {
-            Pool::Streamed => ("pool.streamed", "streamed textures"),
-            Pool::Textures => ("pool.textures", "texture objects"),
-            Pool::Copies => ("pool.copies", "title memory copies"),
-            Pool::FedHeap => ("pool.fed_heap", "fed graphics heap"),
-            Pool::Geometry => ("pool.geometry", "geometry pieces"),
-            Pool::RayTracing => ("pool.ray_tracing", "ray tracing"),
-            Pool::Bind => ("pool.bind", "bind scratch, tables"),
-            Pool::FrameGen => ("pool.frame_gen", "frame generation"),
-            Pool::Sharpen => ("pool.sharpen", "sharpening"),
-            Pool::Upload => ("pool.upload", "upload, staging"),
-            Pool::ReadBack => ("pool.read_back", "read-backs"),
-            Pool::Diagnostics => ("pool.diagnostics", "diagnostics"),
-            Pool::AliasPool => ("pool.alias_pool", "alias pool, shared"),
-        };
-        larp_core::i18n::lookup(key).unwrap_or(fallback)
+        match self {
+            Pool::Streamed => "streamed textures",
+            Pool::Textures => "texture objects",
+            Pool::Copies => "title memory copies",
+            Pool::FedHeap => "fed graphics heap",
+            Pool::Geometry => "geometry pieces",
+            Pool::RayTracing => "ray tracing",
+            Pool::Bind => "bind scratch, tables",
+            Pool::FrameGen => "frame generation",
+            Pool::Sharpen => "sharpening",
+            Pool::RayReconstruction => "ray reconstruction",
+            Pool::Upload => "upload, staging",
+            Pool::ReadBack => "read-backs",
+            Pool::Diagnostics => "diagnostics",
+            Pool::AliasPool => "alias pool, shared",
+        }
     }
 }
 
@@ -370,6 +373,13 @@ fn title_wc_heap_use() -> Option<[u64; 3]> {
 
 /// How often the line is written.
 const EVERY: Duration = Duration::from_secs(30);
+/// How often the line is written when `LARP_MEM_LOG=1` is set in release builds.
+const EVERY_MEM_LOG: Duration = Duration::from_secs(10);
+
+fn mem_log_enabled() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var("LARP_MEM_LOG").as_deref() == Ok("1"))
+}
 
 /// When the line was last written, in milliseconds from [`START`]; whether
 /// the card's use was above its budget at the last look.
@@ -380,9 +390,8 @@ static OVER: AtomicBool = AtomicBool::new(false);
 /// Once a second (the frame line's): writes the account's line every
 /// [`EVERY`], and at once when the card's use first passes its budget.
 pub(crate) fn second() {
-    let debug = tracing::enabled!(tracing::Level::DEBUG);
-    let profile = crate::submitzones::profile_on();
-    if !debug && !profile {
+    let force_info = mem_log_enabled();
+    if !force_info && !tracing::enabled!(tracing::Level::DEBUG) {
         return;
     }
     let start = *START.get_or_init(Instant::now);
@@ -391,55 +400,18 @@ pub(crate) fn second() {
     let over = groups.is_some_and(|[own, _]| own[1] > own[0]);
     let was_over = OVER.swap(over, Ordering::Relaxed);
     let passed = over && !was_over;
-    if !passed && now < WRITTEN.load(Ordering::Relaxed) + EVERY.as_millis() as u64 {
+    let every = if force_info { EVERY_MEM_LOG } else { EVERY };
+    if !passed && now < WRITTEN.load(Ordering::Relaxed) + every.as_millis() as u64 {
         return;
     }
     WRITTEN.store(now, Ordering::Relaxed);
-    if debug {
-        line(groups, passed);
-    } else if profile {
-        profile_line(groups, passed);
-    }
-}
-
-/// Compact VRAM summary emitted at INFO every [`EVERY`] (and immediately when
-/// VRAM exceeds DXGI budget) under `LARP_SUBMIT_PROFILE=1`.
-fn profile_line(groups: Option<[[u64; 4]; 2]>, passed: bool) {
-    let mb = |b: u64| b >> 20;
-    let a = now();
-    let card = a.total(Place::Card);
-    let (used_mb, budget_mb, shared_mb, unattr_mb) = match groups {
-        Some([own, shared]) => (
-            mb(own[1]),
-            mb(own[0]),
-            mb(shared[1]),
-            (own[1] as i64 - card as i64) / (1 << 20),
-        ),
-        None => (mb(card), 0, 0, 0),
-    };
-    tracing::info!(
-        "vram profile (LARP_SUBMIT_PROFILE){}: used {} / budget {} MB, shared {} MB | streamed {} textures {} alias {} copies {} geom {} rt {} fg {} free {} (streamed_free {}) unattributed {} MB",
-        if passed { " [OVER BUDGET]" } else { "" },
-        used_mb,
-        budget_mb,
-        shared_mb,
-        mb(a.pools[Pool::Streamed as usize][Place::Card as usize]),
-        mb(a.pools[Pool::Textures as usize][Place::Card as usize]),
-        mb(a.pools[Pool::AliasPool as usize][Place::Card as usize]),
-        mb(a.pools[Pool::Copies as usize][Place::Card as usize]),
-        mb(a.pools[Pool::Geometry as usize][Place::Card as usize]),
-        mb(a.pools[Pool::RayTracing as usize][Place::Card as usize]),
-        mb(a.pools[Pool::FrameGen as usize][Place::Card as usize]),
-        mb(a.free[0]),
-        mb(a.streamed_free),
-        unattr_mb,
-    );
+    line(groups, passed, force_info);
 }
 
 /// The account's line. The kept mip textures' bytes in it are read under
 /// the mip handles' lock (`crate::mips::kept_bytes`): once a line, not by
 /// the panel.
-fn line(groups: Option<[[u64; 4]; 2]>, passed: bool) {
+fn line(groups: Option<[[u64; 4]; 2]>, passed: bool, as_info: bool) {
     let mb = |b: u64| b >> 20;
     let a = now();
     let kept = crate::mips::kept_bytes();
@@ -472,7 +444,7 @@ fn line(groups: Option<[[u64; 4]; 2]>, passed: bool) {
             )
         },
     );
-    tracing::debug!(
+    let msg = format!(
         "the layer's memory on the host device, MB{}: on the card {}: {}; free in the layer's heaps there {} (of it in the \
          streamed textures' heaps {}); in the PC's memory {}: {}; free in the layer's heaps there {}; {}{}{}{}",
         if passed { ", as the card's use passes its budget" } else { "" },
@@ -509,4 +481,9 @@ fn line(groups: Option<[[u64; 4]; 2]>, passed: bool) {
         },
         crate::cardmem::line(&a, kept)
     );
+    if as_info {
+        tracing::info!("{msg}");
+    } else {
+        tracing::debug!("{msg}");
+    }
 }

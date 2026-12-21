@@ -756,16 +756,20 @@ pub(crate) fn playstation(
         .filter_map(|(number, shapes)| {
             let redraw = redraw(controls(*number)?)?;
             // What each redrawn icon was made of, once (the title reads the movie once): a
-            // shape drawn in a colour that does not suit it is found from here.
-            let colour = |shape: Option<&u16>| shape.and_then(|&shape| look(&movie, shape)).map(|(_, rgba)| rgba);
-            tracing::info!(
-                icon = number,
-                ?redraw,
-                shapes = shapes.len(),
-                back = ?colour(shapes.first()),
-                front = ?colour(shapes.last()),
-                "prompts: PlayStation icon"
-            );
+            // shape drawn in a colour that does not suit it is found from here. `tracing` is a
+            // Windows-only dependency of this crate, so the log is too.
+            #[cfg(windows)]
+            {
+                let colour = |shape: Option<&u16>| shape.and_then(|&shape| look(&movie, shape)).map(|(_, rgba)| rgba);
+                tracing::info!(
+                    icon = number,
+                    ?redraw,
+                    shapes = shapes.len(),
+                    back = ?colour(shapes.first()),
+                    front = ?colour(shapes.last()),
+                    "prompts: PlayStation icon"
+                );
+            }
             redrawn(&movie, redraw, shapes, &glyphs, stick_disc)
         })
         .flatten()
@@ -777,7 +781,7 @@ pub(crate) fn playstation(
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use larp_core::pad::PadControl;
     use larp_formats::gfx::{self, Contour, Edge, Movie, Point, ShapeLook};
 
@@ -833,7 +837,7 @@ mod tests {
     /// The fixture icons drawn like the title's: a frame filling the
     /// 1280-twip cell, a shape, then the letter. A trigger's last two shapes
     /// are its two letters, the left one first.
-    fn title_like() -> Vec<u8> {
+    pub(crate) fn title_like() -> Vec<u8> {
         let fixture = icon_movie(&known_icons());
         let movie = Movie::parse(&fixture).unwrap();
         let bodies: Vec<_> = known_icons()
