@@ -3766,12 +3766,15 @@ fn table_constants(
     if crate::regions::touches_owned(address as usize, size as usize) {
         crate::regions::refused(crate::regions::Refused::Constants, address as usize, size as usize);
     }
-    let Some((buffer, offset, _, to)) = list.scratch_view(u64::from(size)) else {
+    let Some((buffer, offset, reused)) = list.table_constants_once(address as *const u8, size as usize) else {
         return Ok(None);
     };
-    list.defer_fill(to, address as *const u8, size as usize, crate::host::StepFrom::FillTable);
     #[cfg(feature = "diagnostics")]
-    drawstat::add(drawstat::CONSTANTS_FILLED, 1);
+    if !reused {
+        drawstat::add(drawstat::CONSTANTS_FILLED, 1);
+    }
+    #[cfg(not(feature = "diagnostics"))]
+    let _ = reused;
     Ok(Some(Constants::At(buffer.to_owned(), offset)))
 }
 
@@ -8846,6 +8849,19 @@ impl State {
                     crate::fsrrr::note_camera(&words);
                 }
             }
+            // Fallback hit-distance capture from TemporalResolve2 (offset 16 dwords in table 1)
+            // so AMD FSR Ray Regeneration & NVIDIA DLSS RR still receive real RT hit distances
+            // when Beer RR skips CS_SpatialFilter_Std (63381c3250b287fa).
+            if let Some(resource) = self.resolve_table_resource(true, 1, 16) {
+                if dlss_rr {
+                    crate::rr::note_hit_distance(resource);
+                }
+                if fsr_rr
+                    && let Some(tex) = crate::resource::host_resource(resource as This).cloned()
+                {
+                    crate::fsrrr::note_hit_distance(tex);
+                }
+            }
         }
         if p.stages.iter().any(|s| s.shader.hash == "63381c3250b287fa")
             && let Some(resource) = self.resolve_table_resource(true, 1, 56)
@@ -9133,12 +9149,16 @@ impl State {
             && !crate::regions::in_execute_read(address as usize, size as usize)
     }
 
-    /// Opt-in (`LARP_CBV_SCRATCH_REUSE=1`) until route benchmarks and the
-    /// visual gate confirm cross-epoch CBV scratch revalidation.
+    /// Default ON (lossless cross-epoch CBV scratch revalidation; checks exact
+    /// fill equality and CPU ownership). Set `LARP_CBV_SCRATCH_REUSE=0|off|false|no`
+    /// to disable.
     fn cbv_scratch_reuse_enabled() -> bool {
         static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
         *ON.get_or_init(|| {
-            let on = std::env::var("LARP_CBV_SCRATCH_REUSE").is_ok_and(|v| v.trim() == "1");
+            let on = !std::env::var("LARP_CBV_SCRATCH_REUSE").is_ok_and(|v| {
+                let v = v.trim();
+                v == "0" || v.eq_ignore_ascii_case("off") || v.eq_ignore_ascii_case("false") || v.eq_ignore_ascii_case("no")
+            });
             tracing::info!(on, "perf: revalidate deferred CBV scratch across indirect epochs (LARP_CBV_SCRATCH_REUSE)");
             on
         })

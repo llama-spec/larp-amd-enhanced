@@ -609,8 +609,8 @@ export const friendlyDescriptions: Record<string, string> = {
   neural_rendering_scale: 'Lower values boost FPS with softer AI lighting.',
   upscaler_sharpening: '',
   upscaler_sharpener: 'RCAS looks natural, CAS (DLSS) boosts detail, NIS sharpens edges.',
-  frame_generation: 'Adds extra frames for smoother motion.',
-  frame_generator: 'DLSS needs an RTX card. FSR works on most GPUs.',
+  frame_generation: 'Adds extra frames for smoother motion (2×–5× on FSR, 2×–4× on DLSS/XeSS).',
+  frame_generator: 'DLSS needs an RTX card (up to 4×). FSR works on most GPUs (2×–5× via async MFG).',
   reflex: 'Lowers input lag. Boost keeps GPU clocks high.',
   frame_warp: 'Experimental RTX camera warp for snappier aim. Needs an upscaler.',
   frame_warp_reach: 'Max camera shift per frame. Above 1.9 deg may blur screen edges.',
@@ -720,6 +720,7 @@ export const segmentedTitleControls: Record<string, SegmentedOption[]> = {
     { value: '2x', label: '2×' },
     { value: '3x', label: '3×' },
     { value: '4x', label: '4×' },
+    { value: '5x', label: '5×' },
   ],
   frame_generator: [
     { value: 'default', label: 'Auto' },

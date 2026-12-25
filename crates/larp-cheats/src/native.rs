@@ -225,6 +225,14 @@ unsafe extern "C" {
         request: *const c_void,
         mode: u8,
     ) -> i32;
+    fn larp_cheats_grant_weapon_item(
+        build_fn: *mut c_void,
+        submit_fn: *mut c_void,
+        ped_guid: *const ScrGuid,
+        desc: *const c_void,
+        tx_out: *mut u32,
+        built_out: *mut u8,
+    ) -> i32;
 }
 
 /// Shared SEH fault circuit breaker. Once `MAX_FAULTS` exceptions are caught, all calls become no-ops.
@@ -445,11 +453,62 @@ struct RewardRequest {
     extra: *const c_void,
 }
 
+/// Verified Scarlett 1.0.2.1 (`1794606036`) player weapon-grant & live weapon-catalog RVAs.
+///
+/// Provenance: verified by disassembling native `0xF6B90B9A3B4F8493` (`RVA 0x04A8_7F20` ->
+/// `0x14192CE10` -> `0x14192DA80` + `0x14192D2A0` -> `0x142EE4C60`), `CWeaponInfo` lookup
+/// `0x140081790`, and holster/carry-slot check `0x141614B50` in `game_scarlett_master.exe`.
+pub mod weapon_rva {
+    /// Builds an `AddWeaponRequest` from `(ScrGuid* ped, WeaponGrantDesc* desc, void* out_req)`.
+    pub const BUILD_WEAPON_REQ: usize = 0x0192_DA80;
+    /// Submits an `AddWeaponRequest` via `0x142EE4C60(&owner+0x190, tx_out, req, &zero_cb)`.
+    pub const SUBMIT_WEAPON_REQ: usize = 0x0192_D2A0;
+    /// Live `CWeaponItemInfo` catalog pointer (`qword [0x14AAE38B8]`, count @ `+0x14`, rel32 array @ `+0x18`).
+    pub const WEAPON_ITEMS_MGR: usize = 0x0AAE_38B8;
+    /// Live `CWeaponInfo` catalog pointer (`qword [0x14A922FC0]`, count @ `+0x14`, rel32 array @ `+0x18`).
+    pub const WEAPON_INFOS_MGR: usize = 0x0A92_2FC0;
+    /// Base pointer for relative 32-bit offsets in both weapon catalogs (`qword [0x14AB83EC0]`).
+    pub const POOL_BASE: usize = 0x0AB8_3EC0;
+    /// Default add reason hash verified at `0x14296C8B4` and `0x142F5048D`.
+    pub const REASON_DEFAULT: u32 = 0x0665_32DD;
+
+    pub const BUILD_WEAPON_REQ_BYTES: [u8; 12] =
+        [0x41, 0x57, 0x41, 0x56, 0x41, 0x55, 0x41, 0x54, 0x56, 0x57, 0x55, 0x53];
+    pub const SUBMIT_WEAPON_REQ_BYTES: [u8; 12] =
+        [0x41, 0x56, 0x56, 0x57, 0x53, 0x48, 0x81, 0xEC, 0xA8, 0x01, 0x00, 0x00];
+}
+
+/// Verified `0x30`-byte input descriptor for `0x14192DA80` (`WeaponGrantDesc`).
+#[repr(C, align(16))]
+struct WeaponGrantDesc {
+    pad0: u64,        // +0x00
+    pad1: u64,        // +0x08
+    weapon_hash: u32, // +0x10 (used via 0x140081790 when item_hash == 0)
+    item_hash: u32,   // +0x14 (used via 0x14AAE38B8 when nonzero)
+    ammo_mode: u32,   // +0x18 (0 = clips*amount, 1 = raw amount, 2 = max ammo via 0x14149E490)
+    ammo_amount: u32, // +0x1C
+    attach_hash: u32, // +0x20 (-> req+0x5C)
+    reason: u32,      // +0x24 (-> req+0x70)
+    equip_mode: u32,  // +0x28 (0 = equip wheel/holster, 1 = swap/equip, 2 = req[0x81]=1 bypass carry limit)
+    flags: u32,       // +0x2C (-> req+0x7C, game uses 2 at 0x144C7ECBF)
+}
+
+/// One live weapon entry read from `CWeaponItemInfo` (`0x0AAE_38B8`) or `CWeaponInfo` (`0x0A92_2FC0`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct WeaponItemEntry {
+    pub item_hash: u32,
+    pub weapon_hash: u32,
+    /// Carry-slot class read from `[[[CWeaponInfo+0x28]+0x10]+0x30]` (`0x141614BC0`):
+    /// `1` = sidearm, `2` = longarm, `3` = heavy/throwable, `0` = melee/unrestricted.
+    pub slot_class: u32,
+}
+
 /// Resolved native table + SEH-guarded invoker for one game session.
 pub struct Natives {
     pub base: usize,
     pub build: u32,
     pub cash_verified: bool,
+    pub weapon_verified: bool,
     handlers: HashMap<u64, usize>,
     pub faults: Faults,
 }
@@ -461,10 +520,14 @@ impl Natives {
             && read::<[u8; 12]>(img.base + cash_rva::INVENTORY) == Some(cash_rva::INVENTORY_BYTES)
             && read::<[u8; 12]>(img.base + cash_rva::CASH_BALANCE) == Some(cash_rva::CASH_BALANCE_BYTES)
             && read::<[u8; 12]>(img.base + cash_rva::GRANT_CASH) == Some(cash_rva::GRANT_CASH_BYTES);
+        let weapon_verified = img.build == KNOWN_BUILD
+            && read::<[u8; 12]>(img.base + weapon_rva::BUILD_WEAPON_REQ) == Some(weapon_rva::BUILD_WEAPON_REQ_BYTES)
+            && read::<[u8; 12]>(img.base + weapon_rva::SUBMIT_WEAPON_REQ) == Some(weapon_rva::SUBMIT_WEAPON_REQ_BYTES);
         Self {
             base: img.base,
             build: img.build,
             cash_verified,
+            weapon_verified,
             handlers,
             faults: Faults::default(),
         }
@@ -590,6 +653,210 @@ impl Natives {
     pub fn grant_cash_batch(&self, _amount: i64) -> Result<i64, &'static str> {
         Err("Windows only")
     }
+
+    /// Reads the live loaded `CWeaponItemInfo` catalog (`RVA 0x0AAE_38B8` + `pool_base 0x0AB8_3EC0`),
+    /// falling back to `CWeaponInfo` (`RVA 0x0A92_2FC0`), and returns deduplicated entries interleaved
+    /// across carry-slot classes (`1` sidearm -> `2` longarm -> `3` heavy/throwable -> `0` melee).
+    #[cfg(windows)]
+    pub fn discover_weapon_items(&self) -> Vec<WeaponItemEntry> {
+        if !self.weapon_verified {
+            return Vec::new();
+        }
+        let Some(pool_base) = read::<usize>(self.base + weapon_rva::POOL_BASE) else {
+            return Vec::new();
+        };
+        if pool_base < 0x1_0000 {
+            return Vec::new();
+        }
+        let mut raw = Vec::new();
+        // Primary: `CWeaponItemInfo` (`0x0AAE_38B8`), matching exact check at `0x142EE4A93` (`byte [entry+0x19] == 1`).
+        if let Some(mgr) = read::<usize>(self.base + weapon_rva::WEAPON_ITEMS_MGR)
+            && mgr >= 0x1_0000
+            && let Some(count) = read::<u32>(mgr + 0x14)
+            && let Some(rel_arr) = read::<usize>(mgr + 0x18)
+            && count > 0
+            && count <= 4096
+            && rel_arr >= 0x1_0000
+        {
+            for i in 0..count as usize {
+                let Some(rel) = read::<u32>(rel_arr.saturating_add(i * 4)) else { break };
+                if rel == 0 {
+                    continue;
+                }
+                let entry = pool_base.saturating_add(rel as usize);
+                if read::<u8>(entry + 0x19) != Some(1) {
+                    continue;
+                }
+                let Some(item_hash) = read::<u32>(entry + 0x20) else { continue };
+                let Some(weapon_info) = read::<usize>(entry + 0x28) else { continue };
+                if item_hash == 0 || weapon_info < 0x1_0000 {
+                    continue;
+                }
+                let weapon_hash = read::<u32>(weapon_info + 0x20).unwrap_or(0);
+                let slot_class = read_weapon_slot_class(weapon_info);
+                raw.push(WeaponItemEntry { item_hash, weapon_hash, slot_class });
+            }
+        }
+        // Fallback: `CWeaponInfo` (`0x0A92_2FC0`) when item catalog is empty.
+        if raw.is_empty()
+            && let Some(mgr) = read::<usize>(self.base + weapon_rva::WEAPON_INFOS_MGR)
+            && mgr >= 0x1_0000
+            && let Some(count) = read::<u32>(mgr + 0x14)
+            && let Some(rel_arr) = read::<usize>(mgr + 0x18)
+            && count > 0
+            && count <= 4096
+            && rel_arr >= 0x1_0000
+        {
+            for i in 0..count as usize {
+                let Some(rel) = read::<u32>(rel_arr.saturating_add(i * 4)) else { break };
+                if rel == 0 {
+                    continue;
+                }
+                let weapon_info = pool_base.saturating_add(rel as usize);
+                let Some(weapon_hash) = read::<u32>(weapon_info + 0x20) else { continue };
+                if weapon_hash == 0 {
+                    continue;
+                }
+                let slot_class = read_weapon_slot_class(weapon_info);
+                raw.push(WeaponItemEntry { item_hash: 0, weapon_hash, slot_class });
+            }
+        }
+        order_weapon_items(&raw)
+    }
+
+    #[cfg(not(windows))]
+    pub fn discover_weapon_items(&self) -> Vec<WeaponItemEntry> {
+        Vec::new()
+    }
+
+    /// Grants one verified weapon item to `ped` through the real player inventory path
+    /// (`0x14192DA80` + `0x14192D2A0` -> `0x142EE4C60`).
+    ///
+    /// Tries `equip_mode = 0` first so the weapon equips directly into the player's active
+    /// weapon wheel / holster; if rejected only by holster capacity (`0x141614B50`), retries
+    /// with `equip_mode = 2` (`req[0x81] = 1`, bypasses carry-slot check).
+    /// Returns `Ok((tx_id, equip_mode_used))` on real `CInventory` acceptance.
+    #[cfg(windows)]
+    pub fn grant_weapon_item(&self, ped: ScrGuid, item: WeaponItemEntry) -> Result<(u32, u32), &'static str> {
+        if !self.weapon_verified {
+            return Err("weapon grant unavailable (build/prologue mismatch)");
+        }
+        if self.faults.spent() {
+            return Err("cheat engine halted after faults");
+        }
+        if !ped.is_valid() || (item.item_hash == 0 && item.weapon_hash == 0) {
+            return Err("invalid ped or weapon hash");
+        }
+        let invalid: u32 = read(self.base + cash_rva::INVALID_TX).ok_or("invalid tx sentinel unreadable")?;
+        let build_fn = (self.base + weapon_rva::BUILD_WEAPON_REQ) as *mut c_void;
+        let submit_fn = (self.base + weapon_rva::SUBMIT_WEAPON_REQ) as *mut c_void;
+        let mut any_built = false;
+        for &equip_mode in &[0u32, 2u32] {
+            let desc = WeaponGrantDesc {
+                pad0: 0,
+                pad1: 0,
+                weapon_hash: item.weapon_hash,
+                item_hash: item.item_hash,
+                ammo_mode: 2, // max ammo via 0x14149E490
+                ammo_amount: 999,
+                attach_hash: 0,
+                reason: weapon_rva::REASON_DEFAULT,
+                equip_mode,
+                flags: 2,
+            };
+            let mut tx: u32 = invalid;
+            let mut built: u8 = 0;
+            // SAFETY: verified Scarlett 1.0.2.1 `0x14192DA80` + `0x14192D2A0` wrapped in SEH.
+            let code = unsafe {
+                larp_cheats_grant_weapon_item(
+                    build_fn,
+                    submit_fn,
+                    &raw const ped,
+                    (&raw const desc).cast(),
+                    &raw mut tx,
+                    &raw mut built,
+                )
+            };
+            if code != 0 {
+                self.faults.record(code);
+                return Err("weapon grant faulted");
+            }
+            if built != 0 {
+                any_built = true;
+            } else {
+                // Request builder rejected this item/ped; equip_mode won't change that.
+                break;
+            }
+            if tx != invalid {
+                return Ok((tx, equip_mode));
+            }
+        }
+        if !any_built {
+            Err("weapon builder rejected item")
+        } else {
+            Err("inventory rejected weapon item")
+        }
+    }
+
+    #[cfg(not(windows))]
+    pub fn grant_weapon_item(&self, _ped: ScrGuid, _item: WeaponItemEntry) -> Result<(u32, u32), &'static str> {
+        Err("Windows only")
+    }
+}
+
+#[cfg(windows)]
+fn read_weapon_slot_class(weapon_info: usize) -> u32 {
+    let Some(sub) = read::<usize>(weapon_info + 0x28) else { return u32::MAX };
+    if sub < 0x1_0000 {
+        return u32::MAX;
+    }
+    let Some(meta) = read::<usize>(sub + 0x10) else { return u32::MAX };
+    if meta < 0x1_0000 {
+        return u32::MAX;
+    }
+    read::<u32>(meta + 0x30).unwrap_or(u32::MAX)
+}
+
+/// Pure dedup + carry-slot interleaving helper for discovered weapon items:
+/// drops zero entries, deduplicates by `(item_hash, weapon_hash)`, and round-robins across
+/// carry-slot classes (`1` sidearm -> `2` longarm -> `3` heavy/throwable -> `0` melee -> other)
+/// so the player's weapon wheel gets a weapon in every carry class first.
+pub fn order_weapon_items(raw: &[WeaponItemEntry]) -> Vec<WeaponItemEntry> {
+    let mut seen = std::collections::HashSet::new();
+    let mut buckets: [Vec<WeaponItemEntry>; 5] = Default::default();
+    for &entry in raw {
+        if entry.item_hash == 0 && entry.weapon_hash == 0 {
+            continue;
+        }
+        if !seen.insert((entry.item_hash, entry.weapon_hash)) {
+            continue;
+        }
+        let b = match entry.slot_class {
+            1 => 0, // sidearms first
+            2 => 1, // longarms/rifles/shotguns
+            3 => 2, // heavy/throwables
+            0 => 3, // melee/unrestricted
+            _ => 4,
+        };
+        buckets[b].push(entry);
+    }
+    let total: usize = buckets.iter().map(Vec::len).sum();
+    let mut out = Vec::with_capacity(total);
+    let mut cursors = [0usize; 5];
+    while out.len() < total {
+        let mut progressed = false;
+        for b in 0..5 {
+            if cursors[b] < buckets[b].len() {
+                out.push(buckets[b][cursors[b]]);
+                cursors[b] += 1;
+                progressed = true;
+            }
+        }
+        if !progressed {
+            break;
+        }
+    }
+    out
 }
 
 /// Convenience macro for invoking a native with 0..N heterogeneous `NativeArg` values.
@@ -655,6 +922,7 @@ pub mod id {
     pub const REFILL_AMMO_IN_CURRENT_PED_WEAPON: u64 = 0x543F_AA0B_F5D5_4848;
     pub const SET_PED_AMMO_BY_TYPE: u64 = 0xEE18_9281_A02E_1E0F;
     pub const GIVE_WEAPON_COLLECTION: u64 = 0x338D_A2FB_7665_FB50;
+    pub const GIVE_WEAPON_ITEM: u64 = 0xF6B9_0B9A_3B4F_8493;
     pub const SET_PED_DROPS_WEAPONS_WHEN_DEAD: u64 = 0xE2E6_2E57_B895_18D3;
     pub const IS_PED_SHOOTING: u64 = 0x32F8_0E5E_CB9E_97D7;
     pub const IS_PED_RELOADING: u64 = 0x739B_A6AE_DB4E_FF39;
@@ -779,6 +1047,15 @@ mod tests {
         assert_eq!(size_of::<CashReward>(), 12);
         assert_eq!(size_of::<RewardRequest>(), 0x40);
         assert_eq!(std::mem::offset_of!(RewardRequest, rewards), 0x28);
+        assert_eq!(size_of::<WeaponGrantDesc>(), 0x30);
+        assert_eq!(std::mem::offset_of!(WeaponGrantDesc, weapon_hash), 0x10);
+        assert_eq!(std::mem::offset_of!(WeaponGrantDesc, item_hash), 0x14);
+        assert_eq!(std::mem::offset_of!(WeaponGrantDesc, ammo_mode), 0x18);
+        assert_eq!(std::mem::offset_of!(WeaponGrantDesc, ammo_amount), 0x1C);
+        assert_eq!(std::mem::offset_of!(WeaponGrantDesc, attach_hash), 0x20);
+        assert_eq!(std::mem::offset_of!(WeaponGrantDesc, reason), 0x24);
+        assert_eq!(std::mem::offset_of!(WeaponGrantDesc, equip_mode), 0x28);
+        assert_eq!(std::mem::offset_of!(WeaponGrantDesc, flags), 0x2C);
 
         let mut args = ArgsBuf::default();
         let guid = ScrGuid { low: 0x1122_3344_5566_7788, high: 0x99AA_BBCC_DDEE_FF00 };
@@ -802,6 +1079,23 @@ mod tests {
         assert_eq!(joaat("currency_cash"), 0x7C40_7083);
         assert_eq!(joaat("am_clear"), joaat("AM_CLEAR"));
         assert_ne!(joaat("am_rain"), joaat("am_thunder"));
+    }
+
+    #[test]
+    fn order_weapon_items_dedups_and_interleaves_carry_classes() {
+        let raw = [
+            WeaponItemEntry { item_hash: 0, weapon_hash: 0, slot_class: 1 },
+            WeaponItemEntry { item_hash: 0xAA, weapon_hash: 0x10, slot_class: 0 },
+            WeaponItemEntry { item_hash: 0xBB, weapon_hash: 0x20, slot_class: 2 },
+            WeaponItemEntry { item_hash: 0xCC, weapon_hash: 0x30, slot_class: 1 },
+            WeaponItemEntry { item_hash: 0xDD, weapon_hash: 0x40, slot_class: 3 },
+            WeaponItemEntry { item_hash: 0xCC, weapon_hash: 0x30, slot_class: 1 }, // dup
+            WeaponItemEntry { item_hash: 0xEE, weapon_hash: 0x50, slot_class: 1 },
+        ];
+        let ordered = order_weapon_items(&raw);
+        let hashes: Vec<u32> = ordered.iter().map(|e| e.item_hash).collect();
+        // Round-robin: sidearm (1) -> longarm (2) -> heavy (3) -> melee (0), then remaining sidearm.
+        assert_eq!(hashes, vec![0xCC, 0xBB, 0xDD, 0xAA, 0xEE]);
     }
 
     #[test]

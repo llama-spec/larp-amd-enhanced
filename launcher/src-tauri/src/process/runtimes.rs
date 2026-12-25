@@ -64,6 +64,7 @@ impl<'a> FrameGenChoice<'a> {
             Some("1" | "2" | "2x") => Some("2x"),
             Some("3" | "3x") => Some("3x"),
             Some("4" | "4x") => Some("4x"),
+            Some("5" | "5x") => Some("5x"),
             _ => None,
         }
         .or_else(|| saved("frame_generation"))

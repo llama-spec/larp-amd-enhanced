@@ -11,10 +11,10 @@ export type Group = [string, string[]]
 export const groups: Partial<Record<SettingsTab, Group[]>> = {
   graphics: [
     ['Preset', ['preset', 'console', 'graphics_preset']],
-    ['Image quality', ['upscaler', 'upscaler_mode', 'fsr4_model', 'upscaler_sharpener', 'upscaler_sharpening', 'ray_reconstruction', 'fsr_ray_regeneration']],
+    ['Image quality', ['upscaler', 'upscaler_mode', 'fsr4_model', 'texture_bias', 'upscaler_sharpener', 'upscaler_sharpening', 'ray_reconstruction', 'fsr_ray_regeneration']],
     ['Frame generation', ['frame_generation', 'frame_generator', 'frame_pacer', 'fsr_mfg_lean', 'fsr_mfg_decisive', 'useMfgUnlocker']],
     ['Input delay', ['reflex', 'antilag2', 'frame_warp']],
-    ['Ray tracing & lighting', ['radiance_cache', 'rt_shadow_accuracy', 'sun_shadow_fix']],
+    ['Ray tracing & lighting', ['rt_ultra', 'beer_rr', 'radiance_cache', 'rt_shadow_accuracy', 'sun_shadow_fix']],
     ['Detail', ['texture_detail', 'draw_scale', 'crowd_density', 'traffic_density']],
     ['Effects', ['motion_blur', 'depth_of_field', 'vignette', 'aim_vignette', 'dark_edges', 'heat_haze']],
     ['ReShade & Color', ['reshade_master', 'reshade', 'color_filter', 'exposure', 'reshade_sharpen', 'reshade_black', 'reshade_contrast', 'reshade_vibrance', 'reshade_temp', 'reshade_gamma', 'reshade_bloom']],
@@ -67,5 +67,5 @@ export function settingsSections(definitions: Iterable<Definition>, overrides: r
 // settings can also take effect when the game recreates its renderer.
 export const startOnly = new Set([
   'resolution', 'hdr', 'depth_of_field', 'vignette', 'aim_vignette', 'dark_edges',
-  'heat_haze', 'reflection_quality', 'prompts',
+  'heat_haze', 'reflection_quality', 'prompts', 'beer_rr', 'sun_shadow_fix',
 ])

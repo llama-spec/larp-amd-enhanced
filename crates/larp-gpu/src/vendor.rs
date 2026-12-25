@@ -65,6 +65,25 @@ impl GpuFamily {
     }
 }
 
+/// Native Windows AMD RDNA 3/4 pixel programs excluded from `with_kills_going_on`
+/// (`LARP_KILLS_GO_ON` default):
+/// - `0xc5d4_ff74_b695_d1f2`: native breakable glass (#1928, vodka-rdna #87).
+/// - `0x35df_f737_5942_8365`, `0x43fc_2af1_f709_20f1`, `0x59b1_ba49_4f18_c894`,
+///   `0xb375_6505_5f2f_7d3b`, `0xc10e_7d95_d826_6d2a`: five pixel programs
+///   (vodka-rdna #63; `0x59b1_ba49_4f18_c894` live DRED-confirmed on RX 9070 XT
+///   at `ExecuteIndirect` list 18 cmd 1937/1958 with `0x887A0006` and no page fault)
+///   whose `with_kills_going_on` translation hangs native Windows AMD RDNA 3/4
+///   drivers; excluding them translates them with killed lanes leaving at the kill
+///   without dropping any draw calls.
+const NATIVE_AMD_KILL_EXCLUSIONS: &[u64] = &[
+    0x35df_f737_5942_8365,
+    0x43fc_2af1_f709_20f1,
+    0x59b1_ba49_4f18_c894,
+    0xb375_6505_5f2f_7d3b,
+    0xc10e_7d95_d826_6d2a,
+    0xc5d4_ff74_b695_d1f2,
+];
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct TranslatorPolicy {
     pub wine: bool,
@@ -93,9 +112,9 @@ impl TranslatorPolicy {
             },
             loop_exit: enabled("LARP_LOOP_EXIT"),
             uniform_first_lane: enabled("LARP_UNIFORM_FIRST_LANE"),
-            // #1928 and VGLALALA's vodka-rdna #87: native glass only.
+            // #1928, VGLALALA's vodka-rdna #87 (glass), and vodka-rdna #63 (5 RDNA hang pixel shaders).
             kill_exclusions: if native_amd && family != GpuFamily::Rdna2 {
-                &[0xc5d4_ff74_b695_d1f2]
+                NATIVE_AMD_KILL_EXCLUSIONS
             } else {
                 &[]
             },
@@ -180,6 +199,7 @@ pub(crate) struct HostPolicy {
     pub compact_prebuilt_rt: bool,
     pub keep_updatable_rt_whole: bool,
     pub order_rt_position_copies: bool,
+    pub async_compute_default: bool,
     // Snapshot for reporting. The translator owns this switch and its override.
     pub bvh_fences: bool,
 }
@@ -255,6 +275,7 @@ impl HostPolicy {
             },
             keep_updatable_rt_whole: nvidia_wine,
             order_rt_position_copies: nvidia_wine,
+            async_compute_default: !amd,
             bvh_fences: amd,
         }
     }
@@ -857,6 +878,27 @@ mod tests {
     }
 
     #[test]
+    fn native_amd_kill_exclusions_are_sorted_and_scoped_to_rdna3_and_rdna4() {
+        assert!(NATIVE_AMD_KILL_EXCLUSIONS.windows(2).all(|w| w[0] < w[1]));
+        for required in [
+            0x35df_f737_5942_8365,
+            0x43fc_2af1_f709_20f1,
+            0x59b1_ba49_4f18_c894,
+            0xb375_6505_5f2f_7d3b,
+            0xc10e_7d95_d826_6d2a,
+            0xc5d4_ff74_b695_d1f2,
+        ] {
+            assert!(NATIVE_AMD_KILL_EXCLUSIONS.contains(&required), "{required:016x}");
+        }
+        assert_eq!(defaults(AMD, 0x7550, false).translator.kill_exclusions, NATIVE_AMD_KILL_EXCLUSIONS);
+        assert_eq!(defaults(AMD, 0x744c, false).translator.kill_exclusions, NATIVE_AMD_KILL_EXCLUSIONS);
+        assert!(defaults(AMD, 0x73df, false).translator.kill_exclusions.is_empty());
+        assert!(defaults(AMD, 0x7550, true).translator.kill_exclusions.is_empty());
+        assert!(defaults(NVIDIA, 0x2684, false).translator.kill_exclusions.is_empty());
+        assert!(defaults(INTEL, 0x56a0, false).translator.kill_exclusions.is_empty());
+    }
+
+    #[test]
     fn join_edges_overrides_do_not_enable_loop_experiments() {
         for (vendor, wine) in [(Vendor::Amd, false), (Vendor::Amd, true), (Vendor::Nvidia, false)] {
             for setting in [" 0 ", "1", "bad"] {
@@ -887,12 +929,14 @@ mod tests {
             use TranslationProfile::*;
             assert_eq!(simulated.facts.join_edges, matches!(profile, Amd | AmdRdna2 | AmdRdna4));
             assert!(!simulated.facts.loop_exit && !simulated.facts.uniform_first_lane);
-            let excluded: &[u64] = if matches!(profile, Amd | AmdRdna4) { &[0xc5d4_ff74_b695_d1f2] } else { &[] };
+            let excluded: &[u64] = if matches!(profile, Amd | AmdRdna4) { NATIVE_AMD_KILL_EXCLUSIONS } else { &[] };
             assert_eq!(simulated.facts.kill_exclusions, excluded);
             assert_eq!(simulated.kills.as_deref(), match profile {
-                Amd | AmdRdna4 => Some("all-but:c5d4ff74b695d1f2"),
+                Amd => Some(
+                    "all-but:35dff73759428365,43fc2af1f70920f1,59b1ba494f18c894,b37565055f2f7d3b,c10e7d95d8266d2a,c5d4ff74b695d1f2",
+                ),
                 AmdWine => Some("all"),
-                Nvidia | AmdRdna2 => None,
+                Nvidia | AmdRdna2 | AmdRdna4 => None,
             });
             assert_eq!(simulated.max_wave, fixture.max_wave);
             assert_eq!(simulated.rdna2, profile == TranslationProfile::AmdRdna2);
@@ -1329,11 +1373,11 @@ mod tests {
             ("shader/emit/mod.rs", "_ => lower::host_is_amd(),"),
             (
                 "shader/emit/mod.rs",
-                "kills_go_on_default_for(lower::host_is_amd(), lower::host_is_rdna2())",
+                "kills_go_on_default_for(lower::host_is_amd(), lower::host_is_rdna2(), host_rx_9000())",
             ),
             (
                 "shader/emit/mod.rs",
-                "fn kills_go_on_default_for(is_amd: bool, rdna2: bool) -> bool {",
+                "fn kills_go_on_default_for(is_amd: bool, rdna2: bool, rx9000: bool) -> bool {",
             ),
             ("shader/emit/mod.rs", "pub fn rdna2_device(device: u32) -> bool {"),
             (

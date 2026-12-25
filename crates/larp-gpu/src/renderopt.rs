@@ -4,14 +4,35 @@ use std::sync::{Condvar, Mutex, MutexGuard, OnceLock, TryLockError};
 
 use windows::Win32::Graphics::Direct3D12::{D3D12_RESOURCE_DESC, D3D12_RESOURCE_DIMENSION_BUFFER, ID3D12Resource};
 
-fn enabled(var: &str) -> bool {
-    // The other render options remain opt-in. They are independent of slot locking.
-    std::env::var(var).is_ok_and(|v| matches!(v.trim(), "1" | "on" | "true"))
+fn default_on(raw: Option<&str>) -> bool {
+    raw.map(str::trim).is_none_or(|v| {
+        v != "0"
+            && !v.eq_ignore_ascii_case("off")
+            && !v.eq_ignore_ascii_case("false")
+            && !v.eq_ignore_ascii_case("no")
+    })
+}
+
+fn enabled_default_on(var: &str) -> bool {
+    default_on(std::env::var(var).ok().as_deref())
 }
 
 pub(crate) fn release_held() -> bool {
     static ENABLED: OnceLock<bool> = OnceLock::new();
-    *ENABLED.get_or_init(|| enabled("LARP_OPT_RELEASE_HELD"))
+    *ENABLED.get_or_init(|| {
+        let on = enabled_default_on("LARP_OPT_RELEASE_HELD");
+        tracing::info!(on, "perf: non-blocking release_held + bounded COM reaper (LARP_OPT_RELEASE_HELD)");
+        on
+    })
+}
+
+pub(crate) fn upload_pool() -> bool {
+    static ENABLED: OnceLock<bool> = OnceLock::new();
+    *ENABLED.get_or_init(|| {
+        let on = enabled_default_on("LARP_UPLOAD_POOL");
+        tracing::info!(on, "perf: per-bucket upload buffer pool (LARP_UPLOAD_POOL)");
+        on
+    })
 }
 
 // Streaming bursts can touch several thousand descriptors in one drain.
@@ -165,6 +186,18 @@ mod made_tests {
         assert_eq!(made.lock(0).get(), 42);
         assert_eq!(made.lock(1).get(), 0);
     }
+
+    #[test]
+    fn default_on_opt_flags_enable_by_default_and_respect_kill_switches() {
+        assert!(super::default_on(None));
+        assert!(super::default_on(Some("1")));
+        assert!(super::default_on(Some(" on ")));
+        assert!(super::default_on(Some("true")));
+        assert!(!super::default_on(Some("0")));
+        assert!(!super::default_on(Some(" off ")));
+        assert!(!super::default_on(Some("FALSE")));
+        assert!(!super::default_on(Some("no")));
+    }
 }
 
 fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -190,7 +223,11 @@ impl Mirror {
     pub(crate) fn new(words: usize, slots: usize) -> Option<Box<Self>> {
         static ENABLED: OnceLock<bool> = OnceLock::new();
         ENABLED
-            .get_or_init(|| enabled("LARP_OPT_VIEW_MIRROR"))
+            .get_or_init(|| {
+                let on = enabled_default_on("LARP_OPT_VIEW_MIRROR");
+                tracing::info!(on, "perf: descriptor view mirror fast path (LARP_OPT_VIEW_MIRROR)");
+                on
+            })
             .then(|| Box::new(Self::allocate(words, slots)))
     }
 
@@ -260,6 +297,11 @@ impl Reaped {
             let texels = desc.Width * u64::from(desc.Height) * u64::from(desc.DepthOrArraySize);
             texels * 4 * if desc.MipLevels > 1 { 4 } else { 3 } / 3
         };
+        Self { resource, bytes }
+    }
+
+    pub(crate) fn buffer(resource: ID3D12Resource, width: u64) -> Self {
+        let bytes = if crate::host::references(&resource) == 1 { width } else { 0 };
         Self { resource, bytes }
     }
 }

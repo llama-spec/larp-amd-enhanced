@@ -196,10 +196,50 @@ function updateQuickGraphics(): void {
   views.updateChrome()
 }
 
+function updateRuntimePromptBanner(): void {
+  const banner = el('runtime-prompt-banner')
+  if (!banner) return
+  if (!state.runtimesChecked || !state.config.paths.larpExe || state.coreMismatch || state.tab === 'System') {
+    banner.hidden = true
+    return
+  }
+  const { pending } = selectedRuntimes()
+  const missing = pending.filter(pkg => pkg.status !== 'Verified')
+  if (!missing.length) {
+    banner.hidden = true
+    return
+  }
+  const activeId = state.runtimeProgress?.id
+  const downloading = state.runtimeBusy || !!state.runtimeAuto?.active
+  const names = missing.map(pkg => t(pkg.title)).join(', ')
+  const hasFsr = missing.some(pkg => pkg.id === 'fsr')
+  const heading = downloading
+    ? (activeId
+      ? t('Downloading {0}…', t(missing.find(p => p.id === activeId)?.title ?? activeId))
+      : t('Downloading required runtimes…'))
+    : hasFsr
+      ? t('AMD FidelityFX FSR & runtimes ready to download')
+      : t('Required runtimes missing')
+  const copy = downloading
+    ? t('Installing verified DLLs into your portable LARP folder.')
+    : t('Missing: {0}. Download verified DLLs into your LARP folder and auto-configure now.', names)
+  const actions = downloading
+    ? `<button type="button" class="btn sm ghost" data-tab="System">${tx('View progress')}</button>`
+    : `<button type="button" class="btn sm primary" data-runtime="all" data-unavailable="${!state.config.paths.larpExe}">${icons.download}${hasFsr ? tx('Download FSR & Runtimes') : tx('Download Runtimes')}</button>
+       <button type="button" class="btn sm ghost" data-tab="System">${tx('Runtimes')}</button>`
+  banner.hidden = false
+  const html = `<div class="callout-copy"><strong>${esc(heading)}</strong><p class="callout-text">${esc(copy)}</p></div><div class="callout-actions">${actions}</div>`
+  if (banner.dataset.rendered !== html) {
+    replaceContent(banner, html)
+    banner.dataset.rendered = html
+  }
+}
+
 export function launchNotices(): string {
   return `
       <section id="crash-card" tabindex="-1" aria-labelledby="crash-title" hidden></section>
       <div class="update-banner" id="update-banner" role="region" aria-label="${tx('LARP update')}" hidden></div>
+      <div class="callout runtime-prompt-banner" id="runtime-prompt-banner" role="region" aria-label="${tx('Runtime downloads')}" hidden></div>
       <div class="callout" id="shader-result" hidden>
         <p class="callout-text" id="shader-result-text" role="status"></p>
         <button type="button" class="btn sm ghost" data-action="dismiss-shader-result">${tx('Dismiss')}</button>
@@ -233,5 +273,6 @@ export {
   updateFactsBar,
   playHeading,
   updateQuickGraphics,
+  updateRuntimePromptBanner,
   updateShaderDrawer,
 }

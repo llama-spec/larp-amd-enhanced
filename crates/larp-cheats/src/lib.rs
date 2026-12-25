@@ -31,6 +31,7 @@ pub fn install(image_base: usize) -> Result<usize, String> {
         return Err(format!("PLAYER_PED_ID handler not found ({count} natives scanned)"));
     };
     let cash_ok = natives.cash_verified;
+    let weapon_ok = natives.weapon_verified;
     cheats::set_natives(natives);
     hook::install(ped_id_handler)?;
     cheats::mark_hook_active();
@@ -38,6 +39,7 @@ pub fn install(image_base: usize) -> Result<usize, String> {
         natives = count,
         build = img.build,
         cash_verified = cash_ok,
+        weapon_verified = weapon_ok,
         "cheats: script-thread engine installed (open F10 -> Cheats)"
     );
     Ok(count)

@@ -97,6 +97,7 @@
 //! instance array).
 
 mod opt;
+mod scratch;
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -2240,19 +2241,65 @@ fn keep_generation(list: &HostList, g: Arc<Generation>) {
     }
 }
 
+enum StructureReaders {
+    Found(smallvec::SmallVec<[Arc<Generation>; 4]>, &'static str),
+    PendingForeign,
+    Missing,
+}
+
+/// Pure selection rule for [`rt::structure`]: when `safe_ordering` is true
+/// (`drop_unbuilt()`), never bind a foreign command list's unsubmitted `pending`
+/// TLAS generation — use a pending build on this exact `list_id` or an already-
+/// submitted generation (`Versions::for_list`), while still pinning all live
+/// generations in `held`. Returns `None` when the top level's first build is
+/// only pending on another command list (`submitted.is_none()`).
+fn readers_for_list_into<T, A: smallvec::Array<Item = Arc<Generation<T>>>>(
+    s: &Versions<T>,
+    built: Option<&Arc<Generation<T>>>,
+    list_id: u64,
+    safe_ordering: bool,
+    held: &mut smallvec::SmallVec<A>,
+) -> Option<&'static str> {
+    if !safe_ordering {
+        readers_into(s, built, held);
+        return Some("latest");
+    }
+    let chosen = s.for_list(list_id)?;
+    let kind = if s.submitted.as_ref().is_some_and(|sub| Arc::ptr_eq(sub, chosen)) {
+        "submitted"
+    } else {
+        "same_list_pending"
+    };
+    let start = held.len();
+    held.push(chosen.clone());
+    for g in s.readers() {
+        if !Arc::ptr_eq(g, chosen) {
+            held.push(g.clone());
+        }
+    }
+    if let Some(g) = built
+        && !held[start..].iter().any(|owner| Arc::ptr_eq(owner, g))
+    {
+        held.push(g.clone());
+    }
+    Some(kind)
+}
+
 /// The recorded binding may run before, between, or after queued rebuilds.
 /// Snapshot both the submitted owner and all still-recordable generations.
 /// A later writer retires the previous submitted owner behind the GPU fence.
-fn readers(title: u64) -> smallvec::SmallVec<[Arc<Generation>; 4]> {
+fn readers_for_list(title: u64, list_id: u64, safe_ordering: bool) -> StructureReaders {
     let guard = map_read();
     let Some(s) = guard.as_ref().and_then(|m| m.get(&title)).filter(|s| s.top) else {
-        return smallvec::SmallVec::new();
+        return StructureReaders::Missing;
     };
     let slots = heap_slots();
     let built = slots.as_ref().and_then(|h| h.built.get(&title)).and_then(|shown| shown.generation.as_ref());
     let mut held = smallvec::SmallVec::new();
-    readers_into(s, built, &mut held);
-    held
+    match readers_for_list_into(s, built, list_id, safe_ordering, &mut held) {
+        Some(kind) => StructureReaders::Found(held, kind),
+        None => StructureReaders::PendingForeign,
+    }
 }
 
 /// [`readers`] of the top level `s` with `built` (its last published generation in
@@ -2387,15 +2434,44 @@ pub(crate) fn structure(list: &HostList, title: Option<u64>, hash: &str, view: u
     };
     list.note_rt_read();
     let pool = ready.copies.gpu;
-    if let Some(title) = title {
-        let held = readers(title);
-        if let Some(s) = held.first() {
-            let binding = (s.gpu, pool + s.range.as_ref().map_or(0, |r| r.at));
-            for g in held {
-                keep_generation(list, g);
+    let trace_primary = hash == "3592426e3e9142d8";
+    let note_primary = |outcome: &str, gpu: u64| {
+        if trace_primary {
+            static LOGGED: [std::sync::atomic::AtomicBool; 4] = [const { std::sync::atomic::AtomicBool::new(false) }; 4];
+            let idx = (view as usize).min(LOGGED.len() - 1);
+            if !LOGGED[idx].swap(true, Ordering::Relaxed) {
+                tracing::info!(
+                    hash,
+                    view,
+                    list_id = list.id(),
+                    title = format_args!("{:#x}", title.unwrap_or(0)),
+                    gpu = format_args!("{gpu:#x}"),
+                    outcome,
+                    "host ray tracing: first structure lookup for Primary_GatherVBuffer_WithFar"
+                );
             }
-            count(hash, P_BOUND_HOST);
-            return Some(binding);
+        }
+    };
+    if let Some(title) = title {
+        match readers_for_list(title, list.id(), drop_unbuilt()) {
+            StructureReaders::Found(held, kind) => {
+                if let Some(s) = held.first() {
+                    let binding = (s.gpu, pool + s.range.as_ref().map_or(0, |r| r.at));
+                    note_primary(kind, s.gpu);
+                    for g in held {
+                        keep_generation(list, g);
+                    }
+                    count(hash, P_BOUND_HOST);
+                    return Some(binding);
+                }
+            }
+            StructureReaders::PendingForeign => {
+                note_primary("dropped_foreign_pending", 0);
+                count(hash, P_DROPPED);
+                dropped_unbuilt(hash, title, "a top level's first build is only pending on another command list");
+                return None;
+            }
+            StructureReaders::Missing => {}
         }
     }
     // A top level in the title's structure memory whose first build has not been recorded
@@ -2410,10 +2486,12 @@ pub(crate) fn structure(list: &HostList, title: Option<u64>, hash: &str, view: u
     if drop_unbuilt()
         && let Some(t) = title.filter(|&t| t != 0 && in_structure_memory(t))
     {
+        note_primary("dropped_unbuilt", 0);
         count(hash, P_DROPPED);
         dropped_unbuilt(hash, t, "a top level in the title's structure memory not built yet");
         return None;
     }
+    note_primary("bound_empty", ready.empty_gpu);
     list.keep(&ready.empty);
     count(hash, P_BOUND_EMPTY);
     Some((ready.empty_gpu, pool))
@@ -4441,36 +4519,62 @@ fn describe(g: u64, stand_in: u64) -> Result<Described, Refusal> {
     Ok(Described { desc, index_format, vertex_format, transform, indices, vertices, ib, vb, stride, swap })
 }
 
-/// Keep the traversal preference consistent between sizing, builds and updates.
-/// Default promotes TLAS (`top`) only: forcing `PREFER_FAST_TRACE` on static BLASes
-/// inflates their size by ~1.47x on NVIDIA, causing BLAS copies into the title's fixed
-/// pool slots to be refused and leaving holes in RT shadows (issue #66). Set
-/// `LARP_RT_FAST_TRACE=all` to opt back into BLAS promotion or `0`/`off` to disable.
+/// Keep traversal build flags consistent between sizing, builds, and updates:
+/// - Top-level (TLAS): defaults to `PREFER_FAST_BUILD` (`LARP_RT_FAST_BUILD_TLAS=0` disables),
+///   speeding up per-frame TLAS rebuilds on both AMD and NVIDIA.
+/// - Static non-updatable bottom-level (BLAS): defaults to OFF (`LARP_RT_PREFER_STATIC_TRACE=1`
+///   opts in). Forcing `PREFER_FAST_TRACE` inflates static BLAS size on both NVIDIA (~1.47x,
+///   issue #66) and AMD RDNA 4 (observed pushing `RayTracing` from ~965 MB to 2,331 MB peak
+///   with 812 MB overflowing into `rt_title_in_slabs` and 124 dedicated `rt_own_slabs`).
+/// - Legacy `LARP_RT_FAST_TRACE=0|off|all|blas` remains respected when explicitly set.
 fn fast_trace_flags(top: bool, flags: u32) -> u32 {
-    #[derive(Clone, Copy, PartialEq, Eq)]
-    enum Mode {
-        Off,
-        TlasOnly,
-        All,
-    }
-    static MODE: std::sync::OnceLock<Mode> = std::sync::OnceLock::new();
-    let mode = *MODE.get_or_init(|| match std::env::var("LARP_RT_FAST_TRACE").ok().as_deref().map(str::trim) {
-        Some("0" | "off") => Mode::Off,
-        Some("all" | "blas") => Mode::All,
-        _ => Mode::TlasOnly,
+    const UPDATE: u32 = D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG_ALLOW_UPDATE.0 as u32
+        | D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG_PERFORM_UPDATE.0 as u32;
+    const FAST_BUILD: u32 = D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG_PREFER_FAST_BUILD.0 as u32;
+    const FAST_TRACE: u32 = D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG_PREFER_FAST_TRACE.0 as u32;
+
+    static LEGACY: OnceLock<Option<u8>> = OnceLock::new();
+    let legacy = *LEGACY.get_or_init(|| match std::env::var("LARP_RT_FAST_TRACE").ok().as_deref().map(str::trim) {
+        Some("0" | "off") => Some(0),
+        Some("all" | "blas") => Some(2),
+        _ => None,
     });
-    let promote = match mode {
-        Mode::Off => false,
-        Mode::TlasOnly => top,
-        Mode::All => top || flags & ALLOW_UPDATE == 0,
-    };
-    if promote {
-        let fast_build = D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG_PREFER_FAST_BUILD.0 as u32;
-        let fast_trace = D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG_PREFER_FAST_TRACE.0 as u32;
-        (flags & !fast_build) | fast_trace
-    } else {
-        flags
+    if let Some(m) = legacy {
+        let promote = match m {
+            0 => false,
+            _ => top || flags & UPDATE == 0,
+        };
+        return if promote { (flags & !FAST_BUILD) | FAST_TRACE } else { flags };
     }
+
+    static FAST_BUILD_TLAS: OnceLock<bool> = OnceLock::new();
+    let fast_tlas = *FAST_BUILD_TLAS.get_or_init(|| {
+        let on = !std::env::var("LARP_RT_FAST_BUILD_TLAS")
+            .is_ok_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "off" | "false" | "no"));
+        if on {
+            tracing::info!("ray tracing: TLAS PREFER_FAST_BUILD enabled (LARP_RT_FAST_BUILD_TLAS=0 to disable)");
+        }
+        on
+    });
+
+    if top {
+        return if fast_tlas { (flags & !FAST_TRACE) | FAST_BUILD } else { flags };
+    }
+
+    static PREFER_STATIC_TRACE: OnceLock<bool> = OnceLock::new();
+    let prefer_static = *PREFER_STATIC_TRACE.get_or_init(|| {
+        let on = std::env::var("LARP_RT_PREFER_STATIC_TRACE")
+            .is_ok_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "on" | "true" | "yes"));
+        if on {
+            tracing::info!("ray tracing: static BLAS PREFER_FAST_TRACE opted in (LARP_RT_PREFER_STATIC_TRACE=1)");
+        }
+        on
+    });
+
+    if !prefer_static || flags & UPDATE != 0 || flags & (FAST_BUILD | FAST_TRACE) == FAST_TRACE {
+        return flags;
+    }
+    (flags & !FAST_BUILD) | FAST_TRACE
 }
 
 /// Adapted from iceboerg00/larp-amd 5414ec2 via VGLALALA/vodka-rdna 6b35050
@@ -5251,6 +5355,13 @@ fn publish_builds(accepted: &mut Vec<AcceptedBuild<'_>>, into: &mut PublishedInt
     }
 }
 
+struct InstanceTable {
+    out: ID3D12Resource,
+    gpu: u64,
+    addresses: [u64; 2],
+    live: Arc<Live>,
+}
+
 /// [`record`] on the host list `l`; whether a pass of ours ran.
 fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool) -> bool {
     let _zone = larp_tracy::zone!("ray tracing: host structure builds recorded");
@@ -5288,7 +5399,8 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
         })
         .sum();
     let mut passes = false;
-    let mut written: Vec<ID3D12Resource> = Vec::new();
+    let mut tls_lists = scratch::take();
+    let mut written = std::mem::take(&mut tls_lists.written);
     if decoded > 0
         && let Some(out) = buffer(decoded, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, "ray tracing decoded inputs")
     {
@@ -5361,13 +5473,7 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
     }
     // Snapshot only earlier BLAS commands. Defer writes to persistent instance
     // arrays until every accepted build has scratch and a destination.
-    struct InstanceTable {
-        out: ID3D12Resource,
-        gpu: u64,
-        addresses: [u64; 2],
-        live: Arc<Live>,
-    }
-    let mut tables = Vec::new();
+    let mut tables = std::mem::take(&mut tls_lists.tables);
     let mut table_upload = None;
     for (k, job) in jobs.iter().enumerate() {
         if job.instances.is_none() {
@@ -5386,16 +5492,16 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
         tables.push((k, InstanceTable { out, gpu, addresses, live }));
     }
     // The builds.
-    let mut descs = Vec::new();
+    let mut descs = std::mem::take(&mut tls_lists.descs);
     // The distinct destination resources of `descs`, for scoped UAV barriers
     // around the builds (several builds may share one block resource).
-    let mut build_resources: Vec<ID3D12Resource> = Vec::new();
+    let mut build_resources = std::mem::take(&mut tls_lists.build_resources);
     // Each build's scratch: the title's (a host address) or a range of the layer's buffer (an
     // offset in it, for a rehydrate).
-    let mut build_memory = Vec::new();
+    let mut build_memory = std::mem::take(&mut tls_lists.build_memory);
     let mut scratch_len = 0u64;
     // The bottom levels' copies to write (job, range).
-    let mut writes: Vec<(usize, Arc<Range>)> = Vec::new();
+    let mut writes = std::mem::take(&mut tls_lists.writes);
     // An incompatible refit can revert to a full build, so count the original
     // flags for capacity but allocate only after resolving the effective flags.
     let max_slots = jobs.iter().filter(|j| j.flags & ALLOW_COMPACTION != 0).count() as u64;
@@ -5771,7 +5877,7 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
         // known here, so an inter-build barrier then stays global).
         let title_scratch = build_memory.iter().any(|(at, ..)| at.is_ok());
         let mut batch = (descs.len() > 1).then(BuildBatch::default);
-        for ((desc, k, slot), (at, scratch_size, result_size)) in descs.iter_mut().zip(build_memory) {
+        for ((desc, k, slot), &(at, scratch_size, result_size)) in descs.iter_mut().zip(&build_memory) {
             desc.ScratchAccelerationStructureData = match at {
                 Ok(title) => title,
                 Err(offset) => base + offset,
@@ -5810,6 +5916,7 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
         l.keep(scratch);
     }
     drop(jobs);
+    tls_lists.give(written, tables, descs, build_resources, build_memory, writes);
     passes
 }
 
@@ -8868,6 +8975,30 @@ mod cpu_overhaul_tests {
         assert_eq!(held.len(), 4);
         assert!(Arc::ptr_eq(&held[2], &c));
         assert!(Arc::ptr_eq(&held[3], &published));
+    }
+
+    #[test]
+    fn readers_for_list_drops_foreign_unsubmitted_first_build_and_prefers_submitted() {
+        // First build recorded on list 10, not yet submitted: list 9 must not
+        // bind list 10's unbuilt memory under `safe_ordering`, while list 10 itself may.
+        let mut v: Versions<u32> = Versions::new();
+        let first = v.record_on(1u32, false, 10);
+        let mut held: smallvec::SmallVec<[Arc<super::Generation<u32>>; 4]> = smallvec::SmallVec::new();
+        assert_eq!(super::readers_for_list_into(&v, None, 9, true, &mut held), None);
+        assert!(held.is_empty());
+        assert_eq!(super::readers_for_list_into(&v, None, 10, true, &mut held), Some("same_list_pending"));
+        assert_eq!(held.len(), 1);
+        assert!(Arc::ptr_eq(&held[0], &first));
+
+        // Once submitted, list 9 binds the submitted generation even when list 11
+        // records a replacement pending build, while still pinning both generations.
+        assert!(v.submit(&first, false).is_some());
+        let replacement = v.record_on(2u32, true, 11);
+        held.clear();
+        assert_eq!(super::readers_for_list_into(&v, None, 9, true, &mut held), Some("submitted"));
+        assert_eq!(held.len(), 2);
+        assert!(Arc::ptr_eq(&held[0], &first));
+        assert!(Arc::ptr_eq(&held[1], &replacement));
     }
 
     /// Two lists recording top levels at one map state keep their own

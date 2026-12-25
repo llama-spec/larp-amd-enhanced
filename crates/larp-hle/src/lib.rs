@@ -11,6 +11,7 @@
 //! Resolution order for every import: an implementation in [`modules`],
 //! then the host if [`HostPolicy`] allows that DLL, then `Missing`.
 
+pub mod beer_rr;
 pub mod firstperson;
 mod host;
 pub mod modules;
@@ -19,12 +20,14 @@ pub mod native_actions;
 pub mod population;
 mod registry;
 pub mod rainrange;
+pub mod rtultra;
 pub mod runtime;
 pub mod settings;
 // Ported from larpcity/larp v1.3.0 (#3179): rescues the title's spatial audio setup when the
 // default endpoint refuses it, which otherwise leaves the game silent.
 pub mod spatial_fallback;
 pub mod vehicle;
+pub mod water_order;
 
 pub use host::HostPolicy;
 pub use registry::{HleExport, HleModule, registry};

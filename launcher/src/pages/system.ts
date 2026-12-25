@@ -23,6 +23,7 @@ import { type Package, type RuntimeStatus, type SetupCheck, type SetupOutcome, t
 import { esc } from '../ui'
 import { type Page, views } from '../views'
 import { clearTrimUndo } from '../vram-fit'
+import { updateRuntimePromptBanner } from './play'
 import { confirmSetupPreview, renderSetupGuide, setupOutcomeText } from './setup-review'
 import { invoke } from '@tauri-apps/api/core'
 import { open } from '@tauri-apps/plugin-dialog'
@@ -137,6 +138,7 @@ function wireComponentMenus(): void {
 }
 
 function drawRuntimeProgress(): void {
+  updateRuntimePromptBanner()
   if (state.tab === 'Settings') {
     for (const slot of document.querySelectorAll<HTMLElement>('[data-runtime-percent]')) {
       const percent = runtimePercent(slot.dataset.runtimePercent!)

@@ -59,16 +59,16 @@ impl Tier {
     }
 
     /// Entry percentage threshold for a given effective budget: cards with
-    /// `> 10 GiB` budget (12-32 GB GPUs) keep `Calm` (`goal == 0`) until 90% so
-    /// warm `kept-mips` caches are never churned while gigabytes of headroom remain.
+    /// `> 10 GiB` budget (12-32 GB GPUs) start gentle trimming at 82% (`Steady`, 60 s idle)
+    /// and escalate cleanly before the WDDM paging cliff.
     pub(crate) const fn entry_for(self, budget: u64) -> u64 {
         const LARGE_BUDGET: u64 = 10 << 30;
         if budget > LARGE_BUDGET {
             match self {
                 Tier::Calm => 0,
-                Tier::Steady => 90,
-                Tier::Warm => 94,
-                Tier::Critical => 97,
+                Tier::Steady => 82,
+                Tier::Warm => 88,
+                Tier::Critical => 93,
                 Tier::Over => 100,
             }
         } else {

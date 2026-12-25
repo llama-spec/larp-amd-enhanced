@@ -86,17 +86,25 @@ pub(crate) const COMPUTE: usize = 1;
 /// `D3D12_COMMAND_LIST_TYPE_COMPUTE` queue (with compute-typed allocators/lists
 /// and sanitized compute barriers) so compute work can overlap graphics on GPU.
 /// Disabled when `LARP_ONE_QUEUE=1`.
+fn resolve_async_compute(raw: Option<&str>, is_amd: bool) -> bool {
+    match raw.map(str::trim) {
+        Some("0" | "off" | "false" | "no" | "OFF" | "FALSE" | "NO") => false,
+        Some("1" | "on" | "true" | "yes" | "ON" | "TRUE" | "YES") => true,
+        // Default OFF on AMD (prevents RDNA 3/4 cross-queue amdkmdag.sys TDRs; 0% WDDM compute gain),
+        // default ON on NVIDIA (+14.2% city 1% lows). Explicit LARP_ASYNC_COMPUTE=0/1 overrides both.
+        _ => !is_amd,
+    }
+}
+
 pub(crate) fn async_compute() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| {
-        // Default ON in VODKA (benchmarked +14.2% city 1% lows, faster load); opt out via `LARP_ASYNC_COMPUTE=0`/`off`.
-        let on = !one()
-            && match std::env::var("LARP_ASYNC_COMPUTE").ok().as_deref().map(str::trim) {
-                Some("0" | "off" | "false" | "no" | "OFF" | "FALSE" | "NO") => false,
-                _ => true,
-            };
+        let default_off = crate::vendor::selected() && !crate::vendor::policy().async_compute_default;
+        let on = !one() && resolve_async_compute(std::env::var("LARP_ASYNC_COMPUTE").ok().as_deref(), default_off);
         if on {
             tracing::info!("host queues: true async compute queue enabled (LARP_ASYNC_COMPUTE=1)");
+        } else if default_off {
+            tracing::info!("host queues: async compute defaulted OFF by vendor policy (set LARP_ASYNC_COMPUTE=1 to force)");
         }
         on
     })
@@ -516,4 +524,19 @@ pub(crate) fn line(frames: f64) {
         u[GRAPHICS][2],
         u[COMPUTE][2],
     );
+}
+
+#[cfg(test)]
+mod tests {
+    use super::resolve_async_compute;
+
+    #[test]
+    fn async_compute_defaults_off_on_amd_and_on_for_nvidia_with_overrides() {
+        assert!(!resolve_async_compute(None, true));
+        assert!(resolve_async_compute(None, false));
+        assert!(resolve_async_compute(Some("1"), true));
+        assert!(resolve_async_compute(Some("on"), true));
+        assert!(!resolve_async_compute(Some("0"), false));
+        assert!(!resolve_async_compute(Some("off"), false));
+    }
 }

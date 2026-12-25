@@ -1,5 +1,5 @@
-//! Native DX12 FSR 4.0.2 Multi-Frame Generation (3x / 4x) interceptor,
-//! ported from PengVIn's `shim_vk.c` + `make_pass190_spv.py` to D3D12.
+//! Native DX12 FSR 4.0.2 Multi-Frame Generation (2x / 3x / 4x / 5x) interceptor,
+//! ported from PengVIn 0.3.2's `shim_vk.c` + `make_pass190_spv.py` to D3D12.
 //!
 //! AMD's `amd_fidelityfx_framegeneration_dx12.dll` (4.0.2.4555) runs its ML
 //! optical-flow network once per title frame (`t = 1/2`), finishing with
@@ -7,16 +7,18 @@
 //! current frames using the network's flows (`s0`, `s1`, `f0`, `f1`) and
 //! per-pixel blend weights (`h0..h4`).
 //!
-//! When generating `N` frames (`N = 2` for 3x, `N = 3` for 4x):
+//! When generating `N` frames (`N = 2` for 3x, `N = 3` for 4x, `N = 4` for 5x):
 //! 1. During `ffxCreateContext(CREATE_FRAMEGENERATION)`, a lightweight
 //!    `ID3D12Device::CreateComputePipelineState` hook captures AMD's
 //!    `mlfi_{4k,8k}_pass190` PSO and its `ID3D12RootSignature`.
 //! 2. During `ffxDispatch(DISPATCH_FRAMEGENERATION)`, we pass `count = 1`
 //!    to AMD's DLL so passes 0..189 run once, and our `ID3D12GraphicsCommandList`
-//!    `SetPipelineState`/`Dispatch` hook intercepts the `pass190` dispatch and
-//!    re-runs exact time-`t = (k+1)/(N+1)` HLSL variants (`k = N-1..0`) with
-//!    flow scaling (`2t`, `2(1-t)`), lean power `P`, and decisive power `Q`,
-//!    copying each extra frame from `outputs[0]` into `outputs[k]`.
+//!    `SetPipelineState`/`Dispatch` hook (supporting both `DIRECT` and `COMPUTE`
+//!    command-list vtables) intercepts `pass190` and dispatches exact time-`t =
+//!    (k+1)/(N+1)` HLSL variants (`k = N-1..0`) with PengVIn 0.3.2's 3-step
+//!    fixed-point flow-domain warping (`WARP = 3`), splatted-motion tracking,
+//!    disocclusion fallback, lean power `P`, and decisive power `Q`, copying
+//!    each extra frame from `outputs[0]` into `outputs[k]`.
 //! 3. Outside `ffxCreateContext` / `ffxDispatch`, the hooks pay only one
 //!    relaxed `AtomicU32` load (`HOOK_ACTIVE == 0`) with zero locks or TLS.
 
@@ -99,12 +101,12 @@ pub fn status_line() -> String {
     let n = MULTI_DISPATCHES.load(Ordering::Relaxed);
     if CAPTURED_ANY.load(Ordering::Acquire) {
         if n > 0 {
-            format!("FSR 4 ML MFG active (up to 4x; lean {l}, decisive {d}, {n} dispatches).")
+            format!("FSR 4 ML MFG active (up to 5x, warp=3; lean {l}, decisive {d}, {n} dispatches).")
         } else {
-            format!("FSR 4 ML pass190 hooked (up to 4x ready; lean {l}, decisive {d}).")
+            format!("FSR 4 ML pass190 hooked (up to 5x ready, warp=3; lean {l}, decisive {d}).")
         }
     } else {
-        format!("Ready (activates when FSR 4 ML FG context is created; lean {l}, decisive {d}).")
+        format!("Ready (activates when FSR 4 ML FG context is created; up to 5x, lean {l}, decisive {d}).")
     }
 }
 
@@ -127,8 +129,32 @@ type FnSetPso = unsafe extern "system" fn(this: *mut c_void, pso: *mut c_void);
 type FnDispatch = unsafe extern "system" fn(this: *mut c_void, x: u32, y: u32, z: u32);
 
 static ORIG_CREATE_COMPUTE_PSO: AtomicUsize = AtomicUsize::new(0);
-static ORIG_SET_PSO: AtomicUsize = AtomicUsize::new(0);
-static ORIG_DISPATCH: AtomicUsize = AtomicUsize::new(0);
+
+/// Per-vtable original `SetPipelineState` / `Dispatch` pointers (D3D12 `DIRECT`
+/// and `COMPUTE` command lists can expose distinct COM vtables).
+const MAX_LIST_VTABLES: usize = 8;
+static LIST_VTABLE_COUNT: AtomicUsize = AtomicUsize::new(0);
+static LIST_VTABLES: [AtomicUsize; MAX_LIST_VTABLES] = [const { AtomicUsize::new(0) }; MAX_LIST_VTABLES];
+static ORIG_SET_PSOS: [AtomicUsize; MAX_LIST_VTABLES] = [const { AtomicUsize::new(0) }; MAX_LIST_VTABLES];
+static ORIG_DISPATCHES: [AtomicUsize; MAX_LIST_VTABLES] = [const { AtomicUsize::new(0) }; MAX_LIST_VTABLES];
+
+#[inline]
+fn lookup_list_orig(this: *mut c_void) -> (usize, usize) {
+    let vt = vtable_of(this) as usize;
+    let count = LIST_VTABLE_COUNT.load(Ordering::Acquire).min(MAX_LIST_VTABLES);
+    for i in 0..count {
+        if LIST_VTABLES[i].load(Ordering::Relaxed) == vt {
+            return (
+                ORIG_SET_PSOS[i].load(Ordering::Acquire),
+                ORIG_DISPATCHES[i].load(Ordering::Acquire),
+            );
+        }
+    }
+    (
+        ORIG_SET_PSOS[0].load(Ordering::Acquire),
+        ORIG_DISPATCHES[0].load(Ordering::Acquire),
+    )
+}
 
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
 struct VariantKey {
@@ -228,24 +254,36 @@ pub(crate) fn install_device_hook(device: &ID3D12Device) {
     }
 }
 
-/// Installs the `ID3D12GraphicsCommandList::{SetPipelineState, Dispatch}` hooks once.
+/// Installs the `ID3D12GraphicsCommandList::{SetPipelineState, Dispatch}` hooks
+/// on `list`'s vtable if not already patched (supports both `DIRECT` and `COMPUTE`
+/// command list vtables simultaneously).
 pub(crate) fn install_list_hook(list: &ID3D12GraphicsCommandList) {
-    if LIST_HOOKED.load(Ordering::Acquire) {
-        return;
+    let vt = vtable_of(list.as_raw());
+    let vt_addr = vt as usize;
+    let count = LIST_VTABLE_COUNT.load(Ordering::Acquire).min(MAX_LIST_VTABLES);
+    for i in 0..count {
+        if LIST_VTABLES[i].load(Ordering::Relaxed) == vt_addr {
+            return;
+        }
     }
     static LOCK: Mutex<()> = Mutex::new(());
     let _g = LOCK.lock().unwrap_or_else(|e| e.into_inner());
-    if LIST_HOOKED.load(Ordering::Acquire) {
+    let count = LIST_VTABLE_COUNT.load(Ordering::Acquire).min(MAX_LIST_VTABLES);
+    for i in 0..count {
+        if LIST_VTABLES[i].load(Ordering::Relaxed) == vt_addr {
+            return;
+        }
+    }
+    if count >= MAX_LIST_VTABLES {
+        tracing::warn!("FSR MFG: command-list vtable table full");
         return;
     }
-    let vt = vtable_of(list.as_raw());
     // SAFETY: `SLOT_SET_PSO` and `SLOT_DISPATCH` are derived via `offset_of!` from `ID3D12GraphicsCommandList_Vtbl`.
     let set_res = unsafe { patch_vtable_slot(vt, SLOT_SET_PSO, hook_set_pso as *const () as usize) };
     let Ok(orig_set) = set_res else {
         tracing::warn!("FSR MFG: failed to hook ID3D12GraphicsCommandList::SetPipelineState");
         return;
     };
-    ORIG_SET_PSO.store(orig_set, Ordering::Release);
     let disp_res = unsafe { patch_vtable_slot(vt, SLOT_DISPATCH, hook_dispatch as *const () as usize) };
     let Ok(orig_disp) = disp_res else {
         // Roll back SetPipelineState if Dispatch patching failed.
@@ -253,7 +291,10 @@ pub(crate) fn install_list_hook(list: &ID3D12GraphicsCommandList) {
         tracing::warn!("FSR MFG: failed to hook ID3D12GraphicsCommandList::Dispatch");
         return;
     };
-    ORIG_DISPATCH.store(orig_disp, Ordering::Release);
+    ORIG_SET_PSOS[count].store(orig_set, Ordering::Release);
+    ORIG_DISPATCHES[count].store(orig_disp, Ordering::Release);
+    LIST_VTABLES[count].store(vt_addr, Ordering::Release);
+    LIST_VTABLE_COUNT.store(count + 1, Ordering::Release);
     LIST_HOOKED.store(true, Ordering::Release);
 }
 
@@ -468,7 +509,7 @@ unsafe extern "system" fn hook_create_compute_pso(
         pso = format_args!("{pso_raw:#x}"),
         lean = lean(),
         decisive = decisive(),
-        "FSR MFG: captured pass190 compute pipeline (3x/4x multi-frame generation enabled)"
+        "FSR MFG: captured pass190 compute pipeline (3x/4x/5x warped multi-frame generation enabled)"
     );
     hr
 }
@@ -482,12 +523,14 @@ unsafe extern "system" fn hook_set_pso(this: *mut c_void, pso: *mut c_void) {
             IN_DISPATCH.set(Some(st));
         }
     }
-    let orig: FnSetPso = unsafe { std::mem::transmute(ORIG_SET_PSO.load(Ordering::Acquire)) };
+    let (orig_set_addr, _) = lookup_list_orig(this);
+    let orig: FnSetPso = unsafe { std::mem::transmute(orig_set_addr) };
     unsafe { orig(this, pso) };
 }
 
 unsafe extern "system" fn hook_dispatch(this: *mut c_void, x: u32, y: u32, z: u32) {
-    let orig_disp: FnDispatch = unsafe { std::mem::transmute(ORIG_DISPATCH.load(Ordering::Acquire)) };
+    let (orig_set_addr, orig_disp_addr) = lookup_list_orig(this);
+    let orig_disp: FnDispatch = unsafe { std::mem::transmute(orig_disp_addr) };
     if HOOK_ACTIVE.load(Ordering::Relaxed) == 0 {
         unsafe { orig_disp(this, x, y, z) };
         return;
@@ -545,7 +588,7 @@ unsafe extern "system" fn hook_dispatch(this: *mut c_void, x: u32, y: u32, z: u3
         return;
     }
 
-    let orig_set: FnSetPso = unsafe { std::mem::transmute(ORIG_SET_PSO.load(Ordering::Acquire)) };
+    let orig_set: FnSetPso = unsafe { std::mem::transmute(orig_set_addr) };
     let Some(list) = (unsafe { ID3D12GraphicsCommandList::from_raw_borrowed(&this) }) else {
         unsafe { orig_disp(this, x, y, z) };
         return;
@@ -693,7 +736,8 @@ unsafe fn patch_vtable_slot(vtable: *mut usize, slot: usize, replacement: usize)
 
 /// Generates the exact 1:1 HLSL (`cs_5_1`) equivalent of AMD's `mlfi_{4k,8k}_pass190`
 /// compositor shader for interpolation time `t = num / den`, lean power `lean`, and
-/// decisive power `decisive`.
+/// decisive power `decisive`, incorporating PengVIn 0.3.2's `WARP = 3` fixed-point
+/// flow-domain warping (`make_pass190_spv.py`) for `t != 1/2`.
 ///
 /// Resource layout matches `mlfi_4k_pass190.ll` / `mlfi_8k_pass190.ll` from
 /// `amd_fidelityfx_framegeneration_dx12.dll` (v4.0.2.4555):
@@ -708,6 +752,7 @@ unsafe fn patch_vtable_slot(vtable: *mut usize, slot: usize, replacement: usize)
 /// - `u1`: `rw_prediction` (`RWTexture2D<float4>`)
 pub fn pass190_hlsl(row_stride: u32, num: u32, den: u32, lean: u32, decisive: u32) -> String {
     let t = f64::from(num) / f64::from(den);
+    let use_warp = num * 2 != den;
     let lean_f = f64::from(lean.max(1));
     let a0 = (1.0 - t).powf(lean_f);
     let a1 = t.powf(lean_f);
@@ -716,11 +761,95 @@ pub fn pass190_hlsl(row_stride: u32, num: u32, den: u32, lean: u32, decisive: u3
     let guard = if lean <= 1 { 1e-6 } else { 1e-6 * a0.min(a1) };
     let m0 = 2.0 * a0 / (a0 + a1);
     let m1 = 2.0 * a1 / (a0 + a1);
+    // PengVIn 0.3.2 WARP=3 constants (make_pass190_spv.py).
+    let c_warp = t - 0.5;
+    let c_near = if t < 0.5 { -t } else { 1.0 - t };
+    let c_big = (t - 0.5).abs();
+    let near_tex = if t < 0.5 { "r_input_rgb0" } else { "r_input_rgb1" };
 
     let decisive_pow = match decisive.clamp(1, 3) {
         1 => "float2(a_t, b_t)",
         2 => "float2(a_t * a_t, b_t * b_t)",
         _ => "float2(a_t * a_t * a_t, b_t * b_t * b_t)",
+    };
+
+    let warp_block = if use_warp {
+        format!(
+            r#"
+        uint sw, sh;
+        r_input_packed_splatted0to05.GetDimensions(sw, sh);
+        float2 sdim = float2((float)sw, (float)sh);
+        float2 shalf = (sdim / fdim) * 0.5;
+
+        float2 q = uv;
+        float2 m_net0 = float2(0.0, 0.0);
+        float2 m_net_last = float2(0.0, 0.0);
+        float2 m_prev = float2(0.0, 0.0);
+        float2 m_last = float2(0.0, 0.0);
+        float2 q_prev = uv;
+
+        [unroll]
+        for (int wi = 0; wi < 4; ++wi) {{
+            float2 wf0 = rw_output_flow_0to05.SampleLevel(g_sampler_linear, q, 0.0);
+            float2 wf1 = rw_output_flow_1to05.SampleLevel(g_sampler_linear, q, 0.0);
+            float2 m_net = wf1 - wf0;
+            if (wi == 0) m_net0 = m_net;
+            m_net_last = m_net;
+
+            int2 sc = int2(q * sdim - shalf);
+            uint pk0 = r_input_packed_splatted0to05.Load(int3(sc, 0)).x;
+            uint pk1 = r_input_packed_splatted1to05.Load(int3(sc, 0)).x;
+            float2 sp0 = float2(f16tof32(pk0 & 0xFFFFu), f16tof32(pk0 >> 16u));
+            float2 sp1 = float2(f16tof32(pk1 & 0xFFFFu), f16tof32(pk1 >> 16u));
+            bool both_valid = (sp0.x != 65504.0) && (sp1.x != 65504.0);
+            float2 wm = both_valid ? (sp0 - sp1) : m_net;
+
+            if (wi == 2) m_prev = wm;
+            if (wi == 3) {{
+                m_last = wm;
+                q_prev = q;
+            }}
+            q = saturate(uv - wm * C_WARP);
+        }}
+
+        float rl = length((q - q_prev) * fdim);
+        float rw = saturate((rl - WARP_TOL) * WARP_IRAMP);
+        float bl = length((m_net0 - m_net_last) * fdim) * C_BIG;
+        float bw = saturate((bl - WARP_BIG) * WARP_IBIGR);
+        float qw = max(rw, bw);
+        float cw = rw * (1.0 - bw);
+        float2 sample_uv = lerp(q, uv, qw);
+        float2 tensor_px = sample_uv * fdim;
+
+        float2 m_bg = (length(m_prev) < length(m_last)) ? m_prev : m_last;
+        float2 fb_uv = clamp(uv + m_bg * C_NEAR, generationRectMinUV, generationRectMaxUV);
+        float3 fb_col = {near_tex}.SampleLevel(g_sampler_linear, fb_uv, 0.0).rgb;
+"#
+        )
+    } else {
+        r#"
+        float2 sample_uv = uv;
+        float2 tensor_px = px;
+        float cw = 0.0;
+        float3 fb_col = float3(0.0, 0.0, 0.0);
+"#
+        .to_owned()
+    };
+
+    let flow_sample_block = if use_warp {
+        r#"
+        float3 rgb1_s = r_input_rgb1.SampleLevel(g_sampler_linear, clamp(sample_uv - s1, generationRectMinUV, generationRectMaxUV), 0.0).rgb;
+        float3 rgb0_s = r_input_rgb0.SampleLevel(g_sampler_linear, clamp(sample_uv - s0, generationRectMinUV, generationRectMaxUV), 0.0).rgb;
+        float3 rgb0_f = r_input_rgb0.SampleLevel(g_sampler_linear, clamp(sample_uv + f0, generationRectMinUV, generationRectMaxUV), 0.0).rgb;
+        float3 rgb1_f = r_input_rgb1.SampleLevel(g_sampler_linear, clamp(sample_uv + f1, generationRectMinUV, generationRectMaxUV), 0.0).rgb;
+"#
+    } else {
+        r#"
+        float3 rgb1_s = r_input_rgb1.SampleLevel(g_sampler_linear, clamp(uv - s1 * K1, generationRectMinUV, generationRectMaxUV), 0.0).rgb;
+        float3 rgb0_s = r_input_rgb0.SampleLevel(g_sampler_linear, clamp(uv - s0 * K0, generationRectMinUV, generationRectMaxUV), 0.0).rgb;
+        float3 rgb0_f = r_input_rgb0.SampleLevel(g_sampler_linear, clamp(uv + f0 * K0, generationRectMinUV, generationRectMaxUV), 0.0).rgb;
+        float3 rgb1_f = r_input_rgb1.SampleLevel(g_sampler_linear, clamp(uv + f1 * K1, generationRectMinUV, generationRectMaxUV), 0.0).rgb;
+"#
     };
 
     format!(
@@ -764,6 +893,13 @@ static const float GUARD = {guard:.9e};
 static const float M0 = {m0:.9e};
 static const float M1 = {m1:.9e};
 static const float DGUARD = 1.0e-20;
+static const float C_WARP = {c_warp:.9e};
+static const float C_NEAR = {c_near:.9e};
+static const float C_BIG = {c_big:.9e};
+static const float WARP_TOL = 0.25;
+static const float WARP_IRAMP = 1.33333337;
+static const float WARP_BIG = 12.0;
+static const float WARP_IBIGR = 0.083333336;
 
 float2 tilt_pair(float a, float b) {{
     float s = a + b;
@@ -850,9 +986,10 @@ void main(uint3 gid : SV_DispatchThreadID) {{
     if (outside || reset != 0) {{
         color = r_input_rgb1.Load(int3(gid.xy, 0)).rgb;
     }} else {{
+{warp_block}
         uint tw = tensorSizes[90].x;
         uint th = tensorSizes[90].y;
-        float2 pc = max(px * 0.25 - 0.5, 0.0);
+        float2 pc = max(tensor_px * 0.25 - 0.5, 0.0);
         uint x0 = min((uint)floor(pc.x), tw - 1u);
         uint y0 = min((uint)floor(pc.y), th - 1u);
         uint x1 = min(x0 + 1u, tw - 1u);
@@ -878,19 +1015,14 @@ void main(uint3 gid : SV_DispatchThreadID) {{
         float2 v45 = lerp(lerp(a00_2, a10_2, fx), lerp(a01_2, a11_2, fx), fy);
         float h[6] = {{ v01.x, v01.y, v23.x, v23.y, v45.x, v45.y }};
 
-        float v1 = sample_validity(r_input_packed_splatted1to05, uv);
-        float v0 = sample_validity(r_input_packed_splatted0to05, uv);
-        float2 s0 = load_splat_flow(r_input_packed_splatted0to05, uv, fdim.x);
-        float2 s1 = load_splat_flow(r_input_packed_splatted1to05, uv, fdim.x);
+        float v1 = sample_validity(r_input_packed_splatted1to05, sample_uv);
+        float v0 = sample_validity(r_input_packed_splatted0to05, sample_uv);
+        float2 s0 = load_splat_flow(r_input_packed_splatted0to05, sample_uv, fdim.x);
+        float2 s1 = load_splat_flow(r_input_packed_splatted1to05, sample_uv, fdim.x);
 
-        float2 f0 = rw_output_flow_0to05.SampleLevel(g_sampler_linear, uv, 0.0);
-        float2 f1 = rw_output_flow_1to05.SampleLevel(g_sampler_linear, uv, 0.0);
-
-        float3 rgb1_s = r_input_rgb1.SampleLevel(g_sampler_linear, clamp(uv - s1 * K1, generationRectMinUV, generationRectMaxUV), 0.0).rgb;
-        float3 rgb0_s = r_input_rgb0.SampleLevel(g_sampler_linear, clamp(uv - s0 * K0, generationRectMinUV, generationRectMaxUV), 0.0).rgb;
-        float3 rgb0_f = r_input_rgb0.SampleLevel(g_sampler_linear, clamp(uv + f0 * K0, generationRectMinUV, generationRectMaxUV), 0.0).rgb;
-        float3 rgb1_f = r_input_rgb1.SampleLevel(g_sampler_linear, clamp(uv + f1 * K1, generationRectMinUV, generationRectMaxUV), 0.0).rgb;
-
+        float2 f0 = rw_output_flow_0to05.SampleLevel(g_sampler_linear, sample_uv, 0.0);
+        float2 f1 = rw_output_flow_1to05.SampleLevel(g_sampler_linear, sample_uv, 0.0);
+{flow_sample_block}
         float3 blend0 = lerp(rgb0_s, rgb1_s, v1);
         float3 blend1 = lerp(rgb1_s, rgb0_s, v0);
 
@@ -902,8 +1034,9 @@ void main(uint3 gid : SV_DispatchThreadID) {{
         float3 rgb0_px = r_input_rgb0.Load(int3(gid.xy, 0)).rgb;
         float3 rgb1_px = r_input_rgb1.Load(int3(gid.xy, 0)).rgb;
 
-        color = pAB.y * blend0 + pAB.x * blend1 + qAB.x * rgb0_f + qAB.y * rgb1_f
-              + h4_half * (M0 * rgb0_px + M1 * rgb1_px);
+        float3 col = pAB.y * blend0 + pAB.x * blend1 + qAB.x * rgb0_f + qAB.y * rgb1_f
+                   + h4_half * (M0 * rgb0_px + M1 * rgb1_px);
+        color = lerp(col, fb_col, cw);
     }}
 
     if (hudlessAttachedFactor != 0) {{
@@ -995,10 +1128,14 @@ mod tests {
     #[test]
     fn pass190_hlsl_variants_compile_with_d3dcompiler() {
         for &(model, num, den, lean, decisive) in &[
+            (Model::K4, 1, 2, 1, 2),
             (Model::K4, 1, 3, 2, 1),
             (Model::K4, 2, 3, 2, 1),
             (Model::K4, 1, 4, 2, 2),
-            (Model::K8, 3, 4, 4, 3),
+            (Model::K4, 1, 5, 2, 1),
+            (Model::K4, 2, 5, 2, 1),
+            (Model::K4, 3, 5, 2, 1),
+            (Model::K8, 4, 5, 4, 3),
         ] {
             let hlsl = pass190_hlsl(model.row_stride(), num, den, lean, decisive);
             let bc = crate::host::compile(&hlsl, windows::core::s!("main"), windows::core::s!("cs_5_1"))

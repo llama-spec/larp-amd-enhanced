@@ -513,7 +513,12 @@ impl Pending {
         }
         let build = || match &self.base {
             _ if self.shaders.iter().any(|shader| left_out_on_amd(&shader.hash)) => {
-                tracing::info!(pipeline = %self.key, "skipping AMD glass prepass (LARP_AMD_GLASS_PREPASS=1 forces compilation)");
+                let why = self
+                    .shaders
+                    .iter()
+                    .find_map(|shader| left_out_reason_on_amd(&shader.hash))
+                    .unwrap_or("AMD shader leave-out workaround");
+                tracing::info!(pipeline = %self.key, why, "skipping left-out AMD pipeline");
                 None
             }
             None => HostPipeline::new(&self.shaders, self.graphics.as_deref(), false),
@@ -1417,6 +1422,18 @@ fn feeder() {
 
 /// Times the watchdog was fed ([`feeder`]).
 static FEEDS: AtomicU64 = AtomicU64::new(0);
+
+/// Advances the title's 30-second hang watchdog heartbeat once so Windows TDR
+/// recovery and DRED crash reporting finish before the title aborts at `+0x23cf683`.
+pub(crate) fn pulse_watchdog_once() {
+    let at = HEARTBEAT.load(Ordering::Relaxed);
+    if at != 0 {
+        // SAFETY: `HEARTBEAT` is the aligned 8-byte heartbeat word from
+        // `larp_loader::watchdog_heartbeat` in the title's mapped data.
+        unsafe { (*(at as *const AtomicU64)).fetch_add(1, Ordering::Relaxed) };
+        FEEDS.fetch_add(1, Ordering::Relaxed);
+    }
+}
 
 /// The waits past the frame's budget ([`wait_lasting`]) go only to work
 /// the title asks for once (as first made they did not):
@@ -3196,8 +3213,106 @@ fn total_ram_gib() -> Option<u64> {
     memory_status().filter(|m| m.ull_total_phys > 0).map(|m| m.ull_total_phys >> 30)
 }
 
+/// Explosion mesh shader that triggers AMD Windows driver TDR (`0x887A0006`)
+/// on RDNA 3/4 GPUs. Skipped on native Windows AMD unless `LARP_AMD_LEAVE_OUT=off`.
+const AMD_EXPLOSION_MESH: &str = "06a8af4c912176a2";
+
+/// Parses `LARP_AMD_LEAVE_OUT` on an AMD host:
+/// - unset / empty / `default`: [`AMD_EXPLOSION_MESH`] on native Windows AMD, empty otherwise;
+/// - `0` / `off` / `none` / `false` / `no`: empty;
+/// - `1` / `on`: [`AMD_EXPLOSION_MESH`] on any AMD host;
+/// - comma-separated list of `default`, `on`/`1`, and 16-hex shader hashes (optional `0x` prefix).
+fn parse_amd_leave_out(value: Option<&str>, is_amd: bool, is_amd_win: bool) -> Vec<String> {
+    if !is_amd {
+        return Vec::new();
+    }
+    let raw = value.map(str::trim).filter(|v| !v.is_empty()).unwrap_or("default");
+    if matches!(raw.to_ascii_lowercase().as_str(), "0" | "off" | "none" | "false" | "no") {
+        return Vec::new();
+    }
+    let mut list = Vec::new();
+    let mut accepted = false;
+    for token in raw.split(',').map(|t| t.trim().to_ascii_lowercase()) {
+        if token.is_empty() {
+            continue;
+        }
+        let add = match token.as_str() {
+            "default" => {
+                accepted = true;
+                if is_amd_win {
+                    AMD_EXPLOSION_MESH.to_owned()
+                } else {
+                    continue;
+                }
+            }
+            "on" | "1" => {
+                accepted = true;
+                AMD_EXPLOSION_MESH.to_owned()
+            }
+            other => {
+                let h = other.strip_prefix("0x").unwrap_or(other);
+                if h.len() == 16 && h.bytes().all(|b| b.is_ascii_hexdigit()) {
+                    accepted = true;
+                    h.to_owned()
+                } else {
+                    tracing::warn!(
+                        token = %other,
+                        "LARP_AMD_LEAVE_OUT: ignoring unrecognized token (expected default, on, off, or 16-hex hash)"
+                    );
+                    continue;
+                }
+            }
+        };
+        if !list.contains(&add) {
+            list.push(add);
+        }
+    }
+    if !accepted && is_amd_win {
+        list.push(AMD_EXPLOSION_MESH.to_owned());
+    }
+    list
+}
+
+fn amd_leave_out_hashes() -> &'static [String] {
+    static HASHES: OnceLock<Vec<String>> = OnceLock::new();
+    HASHES.get_or_init(|| {
+        let policy = crate::vendor::policy();
+        let is_amd = policy.vendor == crate::vendor::Vendor::Amd;
+        let is_amd_win = is_amd && !crate::host::on_wine();
+        parse_amd_leave_out(std::env::var("LARP_AMD_LEAVE_OUT").ok().as_deref(), is_amd, is_amd_win)
+    })
+}
+
+#[cfg(test)]
+#[test]
+fn parse_amd_leave_out_defaults_and_overrides() {
+    assert_eq!(parse_amd_leave_out(None, false, false), Vec::<String>::new());
+    assert_eq!(parse_amd_leave_out(None, true, false), Vec::<String>::new());
+    assert_eq!(parse_amd_leave_out(None, true, true), vec![AMD_EXPLOSION_MESH.to_owned()]);
+    assert_eq!(parse_amd_leave_out(Some("off"), true, true), Vec::<String>::new());
+    assert_eq!(parse_amd_leave_out(Some("on"), true, false), vec![AMD_EXPLOSION_MESH.to_owned()]);
+    assert_eq!(
+        parse_amd_leave_out(Some("default, 0x0123456789ABCDEF"), true, true),
+        vec![AMD_EXPLOSION_MESH.to_owned(), "0123456789abcdef".to_owned()]
+    );
+}
+
+fn left_out_reason_on_amd(hash: &str) -> Option<&'static str> {
+    if crate::vendor::policy().skip_glass(hash) {
+        return Some("AMD amdxc64 breakable-glass prepass crash workaround (LARP_AMD_GLASS_PREPASS=1 keeps it)");
+    }
+    let hashes = amd_leave_out_hashes();
+    if hashes.iter().any(|h| h.eq_ignore_ascii_case(hash)) {
+        if hash.eq_ignore_ascii_case(AMD_EXPLOSION_MESH) {
+            return Some("AMD Windows RDNA 3/4 explosion mesh TDR workaround (LARP_AMD_LEAVE_OUT=off keeps it)");
+        }
+        return Some("AMD: named in LARP_AMD_LEAVE_OUT");
+    }
+    None
+}
+
 pub(crate) fn left_out_on_amd(hash: &str) -> bool {
-    crate::vendor::policy().skip_glass(hash)
+    left_out_reason_on_amd(hash).is_some()
 }
 
 /// The most pipeline workers a PC's physical memory lets compile concurrently

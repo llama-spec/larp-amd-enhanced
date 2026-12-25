@@ -400,11 +400,23 @@ pub(crate) fn bracket(texture: &crate::resource::HostTexture, access: u32) -> (V
     (there, back)
 }
 
-/// Adapted from @frizzynero's Whiskey v0.1.2. Runtime recording only.
-/// Keep the experiment outside the pipeline manifest's LARP_/VKD3D_ inputs.
+/// Scoped D3D12 enhanced barriers (`LARP_SCOPED_BARRIERS=1|on|true`, opt-in
+/// default off for RDNA 4 stability; also honors legacy `VODKA_SCOPED_BARRIERS=1`).
+/// Runtime recording only — listed in `pipeline::manifest::RUNTIME_ONLY` so
+/// toggling it preserves shader caches.
 pub(crate) fn scoped_barriers() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("VODKA_SCOPED_BARRIERS").is_some_and(|v| v == "1"))
+    *ON.get_or_init(|| {
+        let raw = std::env::var("LARP_SCOPED_BARRIERS")
+            .ok()
+            .or_else(|| std::env::var("VODKA_SCOPED_BARRIERS").ok());
+        let on = raw.is_some_and(|v| {
+            let v = v.trim();
+            v == "1" || v.eq_ignore_ascii_case("on") || v.eq_ignore_ascii_case("true")
+        });
+        tracing::info!(on, "perf: scoped D3D12 enhanced barriers (LARP_SCOPED_BARRIERS)");
+        on
+    })
 }
 
 /// Append only the required layout transitions. In particular, layouts()

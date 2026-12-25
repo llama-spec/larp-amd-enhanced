@@ -92,6 +92,9 @@ pub(crate) struct HostHeap {
     /// (`crate::nullviews`; 0: it reads its texture, or is no such view).
     #[cfg(feature = "diagnostics")]
     null_why: Vec<std::sync::atomic::AtomicU8>,
+    /// Live sampler-heap registration for mip LOD bias updates (`crate::sampler`).
+    #[allow(dead_code)]
+    sampler_registration: Option<crate::sampler::Registration>,
 }
 
 /// The key in `made` of a slot that shows a view made from its record while
@@ -608,16 +611,17 @@ const LIST_SLOTS: u32 = (1 << 17) + (1 << 18);
 /// (`crate::memory`). A list holds the slots it took until its submissions
 /// have run, or it is reset or released.
 ///
-/// Keep the long-standing split until peak use in demanding scenes is
-/// measured ([`note_singles_peak`]): moving slots from the staged region
-/// trades staged views for bundle room.
-const SINGLES: u32 = 1 << 17;
+/// Measured dense downtown scenes (`15k+` draws/frame) hit 99% of `131_072`
+/// single slots and dropped promoted SRV bundles; moving `65_536` slots from
+/// `STAGED` gives `+50%` bundle headroom while keeping `LIST_SLOTS` fixed
+/// (preserving `title_end` and baked shader-cache heap limits).
+const SINGLES: u32 = 196_608;
 
 /// The slots of the view heap made first that hold the staged views
 /// (`super::stage`), past the single slots.
 const STAGED: u32 = LIST_SLOTS - SINGLES;
 
-const _: () = assert!(SINGLES == 131_072 && STAGED == 262_144);
+const _: () = assert!(SINGLES == 196_608 && STAGED == 196_608 && SINGLES + STAGED == LIST_SLOTS);
 
 /// The most single slots any view heap had taken at once since the start
 /// (fixed slots included), for headroom reports.
@@ -848,6 +852,9 @@ impl HostHeap {
         let kept_len = if sampler { count } else { dynamic_base + SINGLES };
         // The dynamic slots that are never handed out.
         let fixed = if cfg!(feature = "diagnostics") && larp_shader::emit::loop_report() { 2 } else { 1 };
+        let sampler_registration = sampler.then(|| {
+            crate::sampler::note_heap(&heap, cpu, size as usize * step as usize)
+        });
         let h = HostHeap {
             heap,
             cpu,
@@ -890,6 +897,7 @@ impl HostHeap {
             null_why: (0..if sampler { 0 } else { slots_end })
                 .map(|_| std::sync::atomic::AtomicU8::new(0))
                 .collect(),
+            sampler_registration,
         };
         // A slot never written is undefined: shaders reading one (a slot
         // the title wrote in a way we do not know, or a table entry no
@@ -4772,12 +4780,14 @@ fn make_inner(view: &View, at: D3D12_CPU_DESCRIPTOR_HANDLE) -> MakeResult<MadeVi
             });
             // SAFETY: a slot of our sampler heap.
             unsafe { device.CreateSampler(&desc, at) };
+            crate::sampler::written(at.ptr, None);
             Some((None, 0, 0, None))
         }
         View::ConsoleSampler(words) => {
             let desc = crate::mip_bias::adjust_console(words);
             // SAFETY: a slot of our sampler heap.
             unsafe { device.CreateSampler(&desc, at) };
+            crate::sampler::written(at.ptr, Some(words));
             Some((None, 0, 0, None))
         }
         View::Placed(unordered, resource, desc) => {
@@ -5953,9 +5963,10 @@ mod tests {
     }
 
     #[test]
-    fn default_split_keeps_the_long_standing_staged_region() {
-        assert_eq!((SINGLES, STAGED), (131_072, 262_144));
+    fn rebalanced_split_preserves_total_list_slots_reservation() {
+        assert_eq!((SINGLES, STAGED), (196_608, 196_608));
         assert_eq!(SINGLES + STAGED, LIST_SLOTS);
+        assert_eq!(LIST_SLOTS, 393_216);
     }
 
     #[test]

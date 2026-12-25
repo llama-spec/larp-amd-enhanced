@@ -143,7 +143,10 @@ pub fn status_line() -> String {
 pub(crate) fn should_handle_tick(antilag_wanted: bool, fg_active: bool) -> Option<u8> {
     match mode() {
         Mode::Off => None,
-        Mode::Auto => (antilag_wanted && fg_active).then_some(STATE_PREDICT),
+        Mode::Auto => {
+            let dedicated_pq = crate::host::host_if_initialized().is_some_and(|h| h.dedicated_present_queue_active());
+            (antilag_wanted && (fg_active || dedicated_pq)).then_some(STATE_PREDICT)
+        }
         Mode::GpuTimed => Some(STATE_PREDICT),
         Mode::GpuWait => Some(STATE_WAIT),
     }

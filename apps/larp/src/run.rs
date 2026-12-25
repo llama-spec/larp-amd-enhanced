@@ -6,6 +6,7 @@ use crate::{Console, Unimplemented};
 
 #[path = "gi_ultra.rs"]
 mod gi_ultra;
+mod tree_quality;
 
 #[cfg(feature = "pgo-flush")]
 fn start_pgo_flusher() {
@@ -362,6 +363,27 @@ pub fn run(
     crate::hooks::settings(&hash, image.base());
     // SAFETY: verified retail image mapped at `image.base()` before any title threads run.
     unsafe {
+        larp_hle::settings::set_tree_quality_hook(tree_quality::install(&hash, &image)?);
+        if hash.as_str() == gi_ultra::BUILD {
+            larp_hle::rtultra::install(image.base());
+            larp_hle::beer_rr::install(
+                &hash,
+                image.base(),
+                image.info().size_of_image as usize,
+                larp_hle::settings::beer_rr_enabled(),
+            );
+            if !larp_hle::settings::live() {
+                let _ = std::thread::Builder::new()
+                    .name("larp-rt-ultra".to_owned())
+                    .spawn(|| loop {
+                        larp_hle::rtultra::frame();
+                        std::thread::sleep(std::time::Duration::from_millis(250));
+                    });
+            }
+        }
+        larp_hle::water_order::install(&hash, image.base(), image.info().size_of_image as usize);
+        crate::hair::install(image.base(), image.info().size_of_image as usize);
+        crate::rt_collector::install(&hash, image.base(), image.info());
         crate::console_preset::install(&hash, image.base());
         crate::phone_exposure::install(&hash, image.base(), image.info().size_of_image as usize);
         crate::rt_local_shadows::install(&hash, image.base(), image.info().size_of_image as usize);

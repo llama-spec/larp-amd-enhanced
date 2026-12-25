@@ -297,7 +297,7 @@ pub(crate) struct Frame<'a> {
     pub depth: &'a ID3D12Resource,
     pub vectors: &'a ID3D12Resource,
     /// The title's picture, in the same state; and the generated ones'
-    /// textures (1 for 2x, 2 for 3x, 3 for 4x), in the state of unordered access.
+    /// textures (1 for 2x, 2 for 3x, 3 for 4x, 4 for 5x), in the state of unordered access.
     pub picture: &'a ID3D12Resource,
     pub outputs: &'a [ID3D12Resource],
     pub size: [u32; 2],
@@ -359,8 +359,8 @@ impl Context {
         Ok(Context { handle, size, max_render: render, next: AtomicU64::new(0), provider, memory })
     }
 
-    /// Records the generation of `f.outputs.len()` frames (`1..=3`, i.e. 2x..4x)
-    /// before `f`'s picture on `list`; Err: the call that failed and its code.
+    /// Records the generation of `f.outputs.len()` frames (`1..=4`, i.e. 2x..5x)
+    /// before `f`'s picture on `list` (either `COMPUTE` or `DIRECT`); Err: the call that failed and its code.
     pub(crate) fn generate(&self, list: &ID3D12GraphicsCommandList, f: &Frame) -> Result<(), String> {
         let api = ffx::api().ok_or("no FidelityFX runtime")?;
         if ffx::device_removed() {
@@ -387,10 +387,6 @@ impl Context {
         let frame = self.next.fetch_add(1, Relaxed);
         let rect = [0, 0, f.size[0] as i32, f.size[1] as i32];
         let mut handle = self.handle;
-        static FG_ASYNC: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-        let allow_async = *FG_ASYNC.get_or_init(|| {
-            std::env::var("LARP_FSR_FG_ASYNC").is_ok_and(|v| v.trim() == "1")
-        });
         let configure = Configure {
             header: Header::new(ffx::CONFIGURE_FRAMEGENERATION),
             swap_chain: f.swap_chain,
@@ -399,7 +395,7 @@ impl Context {
             generation_callback: std::ptr::null(),
             generation_callback_context: std::ptr::null_mut(),
             enabled: true,
-            allow_async,
+            allow_async: false,
             hudless: Resource::NONE,
             flags: NO_SWAP_CHAIN,
             only_generated: false,
@@ -415,7 +411,7 @@ impl Context {
         let prepare = Prepare {
             header: Header::new(ffx::DISPATCH_FRAMEGENERATION_PREPARE_V2),
             frame,
-            flags: NO_SWAP_CHAIN,
+            flags: 0,
             list: list.as_raw(),
             render: f.render,
             jitter: f.jitter,
@@ -425,8 +421,9 @@ impl Context {
             near: f.planes[0],
             far: f.planes[1],
             fov: f.fov,
-            // As AMD's sample: the runtime's own unit.
-            meters: 0.0,
+            // Match PengVIn (`framegen.rs:907`): 1.0 meter per view-space unit so
+            // FSR 4.0.2's depth/camera-motion disocclusion scale is non-zero.
+            meters: 1.0,
             depth: ffx::resource(f.depth, ffx::STATE_COMPUTE_READ),
             vectors: ffx::resource(f.vectors, ffx::STATE_COMPUTE_READ),
             position: f.position,

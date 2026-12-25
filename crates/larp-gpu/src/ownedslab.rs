@@ -542,6 +542,22 @@ fn trim_idle<H>(slabs: &Mutex<Slabs<H>>, idle: impl Fn(u64) -> bool) {
     drop(gone);
 }
 
+/// Immediately releases any fully empty copy slabs (`empty_since.is_some()` /
+/// unreferenced bump slabs) under `Warm`/`Critical` VRAM pressure without
+/// touching any live allocations. Returns the reclaimed slab bytes.
+pub(crate) fn drain_empty_now() -> u64 {
+    if !enabled() {
+        return 0;
+    }
+    let before = COUNTS.kept.load(Relaxed);
+    if reuse_enabled() {
+        REUSE_SLABS.sweep(|_| true);
+    } else {
+        trim_idle(&SLABS, |_| true);
+    }
+    before.saturating_sub(COUNTS.kept.load(Relaxed))
+}
+
 /// Called by the once-per-second host sweep. External resource references
 /// still retain their heap through poolheap::hold or their slot tag.
 pub(crate) fn sweep() {
@@ -551,6 +567,8 @@ pub(crate) fn sweep() {
     let Some(f) = crate::cardmem::figures().filter(|f| f.budget != 0) else { return };
     let (ms, frames) = if f.used > f.target() {
         (1_000, 30)
+    } else if u128::from(f.used) * 100 >= u128::from(f.budget) * 82 {
+        (4_000, 120)
     } else if crate::cardmem::tight_budget() {
         (8_000, 240)
     } else if f.used > (f.budget / 4) * 3 {

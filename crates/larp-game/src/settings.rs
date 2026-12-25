@@ -51,6 +51,15 @@ pub enum Target {
     /// Sun shadow cascade C2/C3 full-tile classifier fix (`larp_shader::emit::by_hash`):
     /// 0 off (default), 1 on.
     SunShadowFix,
+    /// RT Ultra live reflection/GI denoiser preset (`larp_hle::rtultra`):
+    /// 0 off (default), 1 crisp, 2 max, 3 raw, 4 auto.
+    RtUltra,
+    /// Beer RR full-resolution pure-RT raw reflections (`larp_hle::beer_rr`, AMD FSR RR + NVIDIA DLSS RR):
+    /// 0 off (default), 1 on.
+    BeerRr,
+    /// Upscaler texture mip LOD bias curve (`larp_gpu::sampler`):
+    /// -1 auto (default, NVIDIA DLSS guide), -2 nvidia, -3 nyquist, or fixed offset 0.0..=1.0.
+    TextureBias,
     /// Custom title-frame GPU pacer (`larp_gpu::frame_pacer`):
     /// 0 off, 1 auto (default: Anti-Lag 2 under FG), 2 gpu_timed, 3 gpu_wait.
     FramePacer,
@@ -182,6 +191,9 @@ impl Target {
             Target::RadianceCache => Some("off"),
             Target::RtShadowAccuracy => Some("on"),
             Target::SunShadowFix => Some("off"),
+            Target::RtUltra => Some("off"),
+            Target::BeerRr => Some("off"),
+            Target::TextureBias => Some("auto"),
             Target::FramePacer => Some("auto"),
             Target::FsrMfgLean => Some("2"),
             Target::FsrMfgDecisive => Some("1"),
@@ -239,6 +251,9 @@ impl Target {
             | Target::RadianceCache
             | Target::RtShadowAccuracy
             | Target::SunShadowFix
+            | Target::RtUltra
+            | Target::BeerRr
+            | Target::TextureBias
             | Target::FramePacer
             | Target::FsrMfgLean
             | Target::FsrMfgDecisive
@@ -803,9 +818,9 @@ pub const SETTINGS: &[Setting] = &[
         key: "frame_generation",
         page: Page::Picture,
         label: "Frame generation",
-        about: "Generated frames per title frame (2x to 4x on DLSS, FSR 4 ML MFG, or Intel Arc XeSS). Needs DLSS, FSR or XeSS upscaling.",
+        about: "Generated frames per title frame (2x to 5x on FSR 4 ML MFG, 2x to 4x on DLSS or Intel Arc XeSS). Needs DLSS, FSR or XeSS upscaling.",
         target: Target::FrameGeneration,
-        choices: &[c("off", 0.0), c("2x", 1.0), c("3x", 2.0), c("4x", 3.0)],
+        choices: &[c("off", 0.0), c("2x", 1.0), c("3x", 2.0), c("4x", 3.0), c("5x", 4.0)],
         when: When::Now,
         env: Some("LARP_FRAME_GENERATION"),
     },
@@ -813,7 +828,7 @@ pub const SETTINGS: &[Setting] = &[
         key: "frame_generator",
         page: Page::Picture,
         label: "Frame generator",
-        about: "Generator backend: DLSS (Streamline), AMD FSR (2x-4x via native pass190 MFG on FSR 4 ML), or Intel XeSS (takes effect on restart).",
+        about: "Generator backend: DLSS (Streamline), AMD FSR (2x-5x via PengVIn-class async pass190 MFG on FSR 4 ML), or Intel XeSS (takes effect on restart).",
         target: Target::FrameGenerator,
         choices: &[c("dlss", 1.0), c("fsr", 2.0), c("xess", 3.0)],
         when: When::Now,
@@ -874,7 +889,7 @@ pub const SETTINGS: &[Setting] = &[
         key: "fsr_mfg_lean",
         page: Page::Picture,
         label: "FSR MFG lean",
-        about: "How strongly FSR 3x/4x generated frames lean toward the nearer real frame (higher = less ghosting, sharper motion). Live.",
+        about: "How strongly FSR 3x-5x generated frames lean toward the nearer real frame (higher = less ghosting, sharper motion). Live.",
         target: Target::FsrMfgLean,
         choices: &[
             c("1", 1.0),
@@ -891,7 +906,7 @@ pub const SETTINGS: &[Setting] = &[
         key: "fsr_mfg_decisive",
         page: Page::Picture,
         label: "FSR MFG decisive",
-        about: "Sharpens FSR 3x/4x ML blend weights (1 = stock, 2-3 = crisper fast edges with less double-vision). Live.",
+        about: "Sharpens FSR 2x-5x ML blend weights (1 = stock, 2-3 = crisper fast edges with less double-vision). Live.",
         target: Target::FsrMfgDecisive,
         choices: &[c("1", 1.0), c("2", 2.0), c("3", 3.0)],
         when: When::Now,
@@ -941,6 +956,43 @@ pub const SETTINGS: &[Setting] = &[
         choices: SWITCH,
         when: When::Start("sun shadow tile classifiers are compiled at shader translation"),
         env: Some("LARP_SUN_SHADOW_FIX"),
+    },
+    Setting {
+        key: "rt_ultra",
+        page: Page::Picture,
+        label: "Ray tracing quality",
+        about: "Live RT reflection & GI clarity tuning: Crisp (2-pass denoiser, 1.5x RT reflection distance), Max (3x distance, fast GI), or Raw (bypass denoiser for RR). Always-on Q3 NaN/SR_DESTROY guards remain active even when Off.",
+        target: Target::RtUltra,
+        choices: &[c("off", 0.0), c("crisp", 1.0), c("max", 2.0), c("raw", 3.0), c("auto", 4.0)],
+        when: When::Now,
+        env: Some("LARP_RT_ULTRA"),
+    },
+    Setting {
+        key: "beer_rr",
+        page: Page::Picture,
+        label: "Beer RR (Raw Reflections)",
+        about: "Forces full-resolution pure hardware RT reflections (disables console spatial blur, temporal smear, and SSR fallback). Works on AMD (auto-pairs with FSR Ray Regeneration) and NVIDIA (DLSS Ray Reconstruction). Restart required.",
+        target: Target::BeerRr,
+        choices: SWITCH,
+        when: When::Start("raw reflection patches apply before the title starts"),
+        env: Some("LARP_BEER_RR"),
+    },
+    Setting {
+        key: "texture_bias",
+        page: Page::Picture,
+        label: "Texture mip LOD bias",
+        about: "Upscaler texture sharpness curve across FSR, DLSS, and XeSS: Auto/NVIDIA (DLSS guide curve, sharpest), Nyquist (softer, less shimmer), or fixed offset (0.0 raw console bias to 1.0 neutral). Live.",
+        target: Target::TextureBias,
+        choices: &[
+            c("auto", -1.0),
+            c("nvidia", -2.0),
+            c("nyquist", -3.0),
+            c("0.0", 0.0),
+            c("0.5", 0.5),
+            c("1.0", 1.0),
+        ],
+        when: When::Now,
+        env: Some("LARP_TEXTURE_BIAS"),
     },
     Setting {
         key: "frame_warp",

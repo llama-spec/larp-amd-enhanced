@@ -610,12 +610,12 @@ fn backbuffer_target(
     }
 }
 
-fn backbuffer_budget_for(w: u32, h: u32, ui: Option<(u32, u32)>) -> Option<u32> {
+fn backbuffer_budget_for(w: u32, h: u32, ui: Option<(u32, u32)>, separate_ui_4k: bool) -> Option<u32> {
     if w == 0 || h == 0 {
         return None;
     }
     let surface = |w: u32, h: u32| u64::from(w.div_ceil(128)) * u64::from(h.div_ceil(128)) * 0x10000;
-    let ui_plane = if ui.is_none() && (w, h) == (3840, 2160) {
+    let ui_plane = if ui.is_none() && (w, h) == (3840, 2160) && !separate_ui_4k {
         0
     } else {
         let (ui_w, ui_h) = ui.unwrap_or_else(|| larp_game::settings::ui_plane(w, h));
@@ -632,7 +632,8 @@ fn patch_backbuffer_budget(
     h: u32,
     ui: Option<(u32, u32)>,
 ) -> bool {
-    let Some(size) = backbuffer_budget_for(w, h, ui) else { return false };
+    let separate_ui_4k = larp_hle::settings::separate_ui_at_4k();
+    let Some(size) = backbuffer_budget_for(w, h, ui, separate_ui_4k) else { return false };
     let mut patched = 0;
     for &(rva, opcode, stock) in sites {
         let code = |n: u32| {
@@ -3536,22 +3537,24 @@ mod backbuffer_budget_tests {
 
     #[test]
     fn budgets_match_the_title_at_every_listed_output() {
-        // Series X stock (two 4K buffers) and Series S stock (1080p + the UI plane's 4K set).
-        assert_eq!(backbuffer_budget_for(3840, 2160, None), Some(0x0400_0000));
-        assert_eq!(backbuffer_budget_for(1920, 1080, None), Some(0x0520_0000));
-        assert_eq!(backbuffer_budget_for(2560, 1440, None), Some(0x05E0_0000));
-        assert_eq!(backbuffer_budget_for(1664, 936, None), Some(0x04E0_0000));
-        assert_eq!(backbuffer_budget_for(1280, 720, None), Some(0x0480_0000));
-        assert_eq!(backbuffer_budget_for(0, 0, None), None);
+        // Series X stock (two 4K buffers), Series X + separate 4K UI plane (0x0800_0000),
+        // and Series S stock (1080p + the UI plane's 4K set).
+        assert_eq!(backbuffer_budget_for(3840, 2160, None, false), Some(0x0400_0000));
+        assert_eq!(backbuffer_budget_for(3840, 2160, None, true), Some(0x0800_0000));
+        assert_eq!(backbuffer_budget_for(1920, 1080, None, false), Some(0x0520_0000));
+        assert_eq!(backbuffer_budget_for(2560, 1440, None, false), Some(0x05E0_0000));
+        assert_eq!(backbuffer_budget_for(1664, 936, None, false), Some(0x04E0_0000));
+        assert_eq!(backbuffer_budget_for(1280, 720, None, false), Some(0x0480_0000));
+        assert_eq!(backbuffer_budget_for(0, 0, None, false), None);
     }
 
     #[test]
     fn budgets_at_16_10_hold_the_larger_ui_plane() {
         // The output's two buffers and the UI plane's two at 3840x2400, or
         // 3878x2424 (31x19 tiles) with the native-scale pause map adjustment.
-        assert_eq!(backbuffer_budget_for(2560, 1600, None), Some(0x0680_0000));
-        assert_eq!(backbuffer_budget_for(1920, 1200, None), Some(0x05A0_0000));
-        assert_eq!(backbuffer_budget_for(3840, 2400, None), Some(0x0920_0000));
+        assert_eq!(backbuffer_budget_for(2560, 1600, None, false), Some(0x0680_0000));
+        assert_eq!(backbuffer_budget_for(1920, 1200, None, false), Some(0x05A0_0000));
+        assert_eq!(backbuffer_budget_for(3840, 2400, None, false), Some(0x0920_0000));
     }
 
     #[test]
@@ -3575,10 +3578,10 @@ mod backbuffer_budget_tests {
         ] {
             let ui = larp_ultrawide::ui_size((w, h));
             assert_eq!(ui, larp_game::settings::ui_plane(w, h));
-            assert_eq!(backbuffer_budget_for(w, h, Some(ui)), Some(expected), "{w}x{h}");
+            assert_eq!(backbuffer_budget_for(w, h, Some(ui), false), Some(expected), "{w}x{h}");
         }
-        assert_eq!(backbuffer_budget_for(3440, 1440, Some((6450, 2700))), Some(0x0B60_0000));
-        assert_eq!(backbuffer_budget_for(3840, 2160, Some((3840, 2160))), Some(0x0800_0000));
+        assert_eq!(backbuffer_budget_for(3440, 1440, Some((6450, 2700)), false), Some(0x0B60_0000));
+        assert_eq!(backbuffer_budget_for(3840, 2160, Some((3840, 2160)), false), Some(0x0800_0000));
     }
 
     #[test]

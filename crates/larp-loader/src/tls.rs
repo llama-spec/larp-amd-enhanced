@@ -36,6 +36,25 @@ pub fn title_tls_index() -> Option<u32> {
     (index != u32::MAX).then_some(index)
 }
 
+/// The current thread's static TLS block for the title image, read from
+/// `gs:[0x58][title_tls_index()]`. `None` before the image is mapped, if it has
+/// no static TLS, or if this thread has no slot allocated yet.
+pub fn title_tls_block() -> Option<usize> {
+    let index = title_tls_index()?;
+    let array: usize;
+    // SAFETY: the thread's TLS array pointer (TEB+0x58), a plain load.
+    unsafe {
+        std::arch::asm!("mov {}, gs:[0x58]", out(reg) array, options(nostack, readonly, preserves_flags))
+    };
+    if array == 0 {
+        return None;
+    }
+    // SAFETY: the array has a slot for every TLS index of the process, and
+    // `index` is the one the OS gave the title's image.
+    let block = unsafe { ((array + index as usize * 8) as *const usize).read() };
+    (block != 0).then_some(block)
+}
+
 /// Redirects the image's TLS-array loads if the OS gave it an index other
 /// than 0. Returns the number of loads patched.
 ///

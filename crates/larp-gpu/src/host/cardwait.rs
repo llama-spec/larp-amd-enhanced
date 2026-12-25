@@ -52,6 +52,22 @@ pub(super) fn wait(event: HANDLE, what: &str, on_slow: impl FnOnce()) {
             let elapsed = start.elapsed();
             if elapsed >= Duration::from_secs(1) {
                 tracing::warn!(what, ms = elapsed.as_millis() as u64, "card wait ended");
+                // TDR signals all fences on device removal (`WAIT_OBJECT_0`); pulse the
+                // title's 30-second watchdog once so it cannot abort at +0x23cf683 while
+                // we query DRED page-fault/breadcrumb data and in-flight pipelines.
+                crate::pipeline::pulse_watchdog_once();
+                // SAFETY: a plain query on the live device.
+                if let Some(host) = super::host()
+                    && unsafe { host.device.GetDeviceRemovedReason() }.is_err()
+                {
+                    super::fail(format_args!(
+                        "host GPU device removed while waiting for {what} (ended after {} ms)",
+                        elapsed.as_millis()
+                    ));
+                }
+                if elapsed >= Duration::from_secs(10) {
+                    super::log_removal_context();
+                }
             }
             return;
         }
@@ -65,11 +81,18 @@ pub(super) fn wait(event: HANDLE, what: &str, on_slow: impl FnOnce()) {
         if let Some(host) = super::host()
             && unsafe { host.device.GetDeviceRemovedReason() }.is_err()
         {
+            crate::pipeline::pulse_watchdog_once();
             super::fail(format_args!(
                 "host GPU device removed while waiting for {what}"
             ));
         }
         let elapsed = start.elapsed();
+        // On systems with raised TdrDelay (e.g. 16 s -> ~27.6 s TDR reset), pulse the
+        // title's 30 s hang watchdog past 15 s so our own bound / DRED capture wins
+        // cleanly instead of losing the race to +0x23cf683.
+        if elapsed >= Duration::from_secs(15) && bound.is_some_and(|b| elapsed < b) {
+            crate::pipeline::pulse_watchdog_once();
+        }
         if bound.is_some_and(|bound| elapsed >= bound) {
             let context = format!(
                 "card wait for {what} exceeded LARP_CARD_WAIT_BOUND_S after {} s, submissions started {}, finished {}",

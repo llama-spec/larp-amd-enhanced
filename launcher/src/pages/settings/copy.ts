@@ -41,6 +41,30 @@ export const settingCopy: Record<string, SettingCopy> = {
     impact: { GPU: 2, VRAM: 2 },
     tag: 'Beta',
   },
+  fsr_ray_regeneration: {
+    label: 'FSR Ray Regeneration',
+    description:
+      'AMD FidelityFX 1.2.1 AI ray denoiser for reflections, indirect diffuse GI, and distant shadows on RDNA GPUs.',
+    impact: { GPU: 2, VRAM: 1 },
+  },
+  rt_ultra: {
+    label: 'Ray tracing quality',
+    description:
+      'Live RT reflection and GI clarity preset. Crisp uses 2-pass reflection denoising and 1.5× trace distance; Max uses 3× trace distance and fast GI; Raw bypasses the game’s reflection denoiser.',
+    impact: { GPU: 2 },
+  },
+  beer_rr: {
+    label: 'Beer RR (Raw Reflections)',
+    description:
+      'Forces full-resolution pure hardware RT reflections (disables console spatial blur, temporal smear, and SSR fallback). Works on AMD (auto-pairs with FSR Ray Regeneration) and NVIDIA (DLSS Ray Reconstruction).',
+    impact: { GPU: 3, VRAM: 1 },
+    tag: 'AMD + NVIDIA',
+  },
+  texture_bias: {
+    label: 'Texture mip LOD bias',
+    description:
+      'Upscaler texture sharpness curve across FSR, DLSS, and XeSS. Auto/NVIDIA gives maximum texture crispness; Nyquist reduces fine-pattern shimmer.',
+  },
   frame_generation: {
     label: 'Frame generation',
     description:

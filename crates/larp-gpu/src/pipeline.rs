@@ -1383,6 +1383,10 @@ pub fn feed_watchdog_at(at: usize) {
     make::feed_watchdog_at(at);
 }
 
+pub(crate) fn pulse_watchdog_once() {
+    make::pulse_watchdog_once();
+}
+
 // Set once, before title code starts, only for builds with a verified loading
 // barrier. An unknown build or a failed hook retains the original menu hold.
 static PHASE_WAIT_INSTALLED: AtomicBool = AtomicBool::new(false);

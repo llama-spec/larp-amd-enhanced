@@ -3023,7 +3023,8 @@ fn sparse_heaps() -> Option<SparseHeaps> {
         CompactionMode::Always => true,
     };
     let figures = crate::cardmem::figures().map(|f| (f, crate::cardmem::compaction_threshold(f)));
-    let card_over = compaction_pressure(figures, always)?;
+    let critical_trim = crate::cardmem::trim::on() && crate::cardmem::trim::tier() >= crate::cardmem::trim::Tier::Critical;
+    let card_over = compaction_pressure(figures, always)? || critical_trim;
     let (ids, free) = crate::texheap::sparse(SPARSE_MILLI, COMPACT_HEAPS)?;
     if ids.is_empty() || free == 0 {
         return None;

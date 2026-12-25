@@ -215,7 +215,9 @@ fn native_fallback(taken: u64) -> bool {
 /// reset (module comment).
 pub fn ask_upscaler(which: Option<u32>) {
     let which = which.filter(|w| matches!(*w, OWN | DLSS | FSR | XESS)).unwrap_or(DEFAULT);
-    ASKED_UPSCALER.store(which, Relaxed);
+    if ASKED_UPSCALER.swap(which, Relaxed) != which {
+        crate::sampler::render_scale_changed();
+    }
 }
 
 /// `upscaler` ([`DLSS`] or [`FSR`]) cannot answer in this run: why, for
@@ -230,7 +232,10 @@ pub fn missing(upscaler: u32, why: &str) {
 /// [`render_size`]); from any thread, taken at the title's frame
 /// reset. None follows the console, including after an F10 reset.
 pub fn ask_scale(scale: Option<f64>) {
-    ASKED_SCALE.store(scale.map_or(DEFAULT, |value| (value as f32).to_bits()), Relaxed);
+    let next = scale.map_or(DEFAULT, |value| (value as f32).to_bits());
+    if ASKED_SCALE.swap(next, Relaxed) != next {
+        crate::sampler::render_scale_changed();
+    }
 }
 
 /// The title's frame reset is hooked ([`resetting`] is called from it) and
@@ -343,6 +348,21 @@ pub(crate) fn on() -> bool {
     upscaler() != OWN
 }
 
+/// Active upscaler render scale (`render_width / output_width`), for auto sampler mip LOD bias.
+pub(crate) fn render_scale() -> f32 {
+    let selected = selection();
+    if upscaler_of(selected) == OWN {
+        return 1.0;
+    }
+    let scale = f32::from_bits(selected as u32);
+    if scale.is_finite() && scale > 0.2 { scale } else { 1.0 }
+}
+
+/// Whether DLSS Ray Reconstruction is actively denoising frames.
+pub fn rr_denoising() -> bool {
+    upscaler() == DLSS && crate::rr::ready()
+}
+
 // Tequila 94e3ef8: the first samplers can precede the first dispatch.
 // Use only the selected, available DLSS backend and replace the provisional
 // scale as soon as the title sizes its targets (including tile rounding).
@@ -363,6 +383,7 @@ pub fn resetting() {
     crate::mip_bias::set_scale(active.then(|| f32::from_bits(asked as u32)));
     let was = TAKEN.swap(asked, Relaxed);
     if was != asked {
+        crate::sampler::render_scale_changed();
         tracing::info!(
             upscaler = name(upscaler_of(asked)),
             scale = f32::from_bits(asked as u32),

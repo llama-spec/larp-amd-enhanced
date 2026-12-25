@@ -170,9 +170,38 @@ pub fn rain_fix() -> Option<bool> {
     }
 }
 
+static TREE_QUALITY_HOOK: AtomicBool = AtomicBool::new(false);
+static LIVE: AtomicBool = AtomicBool::new(false);
+
+pub fn set_tree_quality_hook(active: bool) {
+    TREE_QUALITY_HOOK.store(active, Ordering::Relaxed);
+}
+
+pub fn tree_quality_hook() -> bool {
+    TREE_QUALITY_HOOK.load(Ordering::Relaxed)
+}
+
+/// Whether the title's settings manager update condition is hooked (live changes + per-frame RT hold).
+pub fn live() -> bool {
+    LIVE.load(Ordering::Relaxed)
+}
+
 /// Called once during startup, after the weather update hook is ready.
 pub fn set_rain_hook_available() {
     RAIN_HOOK.store(true, Ordering::Relaxed);
+}
+
+/// Whether the user enabled Beer RR (Raw Reflections) in `settings.ini` or `LARP_BEER_RR`.
+pub fn beer_rr_enabled() -> bool {
+    let guard = state();
+    let Some(s) = guard.as_ref() else {
+        return false;
+    };
+    s.opts
+        .iter()
+        .find(|o| o.def.target == Target::BeerRr)
+        .and_then(Opt::written)
+        .is_some_and(|v| v >= 0.5)
 }
 
 /// Whether the user explicitly enabled loading `ReShade64.dll` in `settings.ini` or `LARP_RESHADE`.
@@ -293,12 +322,13 @@ fn env(s: &Setting) -> Option<(String, f64)> {
         // Degrees, using the exact same parse + clamp policy as `larp_gpu::framewarp`.
         Target::FrameWarpReach => larp_gpu::framewarp::parse_reach_env(&text).map(f64::from),
         // The same, or the variable's numbers: 0 none, 1 or 2 one picture
-        // to each frame, 3 two, 4 three.
+        // to each frame, 3 two, 4 three, 5 four.
         Target::FrameGeneration => match text.trim() {
             "0" => Some(0.0),
             "1" | "2" => Some(1.0),
             "3" => Some(2.0),
             "4" => Some(3.0),
+            "5" => Some(4.0),
             t => s.choices.iter().find(|c| c.text.eq_ignore_ascii_case(t)).map(|c| c.value),
         },
         // One of the title's sizes, by its text (`2560x1440`).
@@ -317,6 +347,7 @@ fn env(s: &Setting) -> Option<(String, f64)> {
         | Target::RadianceCache
         | Target::RtShadowAccuracy
         | Target::SunShadowFix
+        | Target::BeerRr
         | Target::ReShadeMaster
         | Target::ReShade
         | Target::ScreenEffect(_)
@@ -333,6 +364,20 @@ fn env(s: &Setting) -> Option<(String, f64)> {
             "3" | "ps5" => Some(3.0),
             "4" | "ps5_pro" | "ps5-pro" | "ps5pro" | "pro" => Some(4.0),
             _ => None,
+        },
+        Target::RtUltra => match text.trim().to_ascii_lowercase().as_str() {
+            "0" | "off" | "false" | "stock" | "keep" => Some(0.0),
+            "1" | "crisp" => Some(1.0),
+            "2" | "max" => Some(2.0),
+            "3" | "raw" | "rr" => Some(3.0),
+            "4" | "auto" => Some(4.0),
+            _ => None,
+        },
+        Target::TextureBias => match text.trim().to_ascii_lowercase().as_str() {
+            "auto" => Some(-1.0),
+            "nvidia" => Some(-2.0),
+            "nyquist" | "soft" => Some(-3.0),
+            t => t.parse::<f64>().ok().filter(|v| v.is_finite() && (0.0..=2.0).contains(v)),
         },
         Target::Fsr4Model => larp_gpu::ffx_models::Fsr4Model::from_env(&text).map(|m| f64::from(m as u8)),
         Target::FramePacer => larp_gpu::frame_pacer::Mode::from_env(&text).map(|m| f64::from(m as u8)),
@@ -434,6 +479,9 @@ fn ours(target: Target, value: Option<f64>) {
             larp_gpu::rt_shadow_unpack::set_enabled(value.is_none_or(|v| v >= 0.5));
         }
         Target::SunShadowFix => larp_gpu::shader_cache::ask_sun_shadow_fix(value == Some(1.0)),
+        Target::RtUltra => crate::rtultra::ask_mode(value.map(|v| v.round() as u32)),
+        Target::BeerRr => {}
+        Target::TextureBias => larp_gpu::sampler::set_mode_live(value),
         Target::FramePacer => {
             larp_gpu::frame_pacer::set_mode(larp_gpu::frame_pacer::Mode::from_u8(
                 value.unwrap_or(1.0) as u8,
@@ -559,6 +607,9 @@ fn ours_status(def: &Setting) -> String {
         Target::RadianceCache => larp_gpu::radiance_cache::status_line(),
         Target::RtShadowAccuracy => larp_gpu::rt_shadow_unpack::status_line(),
         Target::SunShadowFix => String::new(),
+        Target::RtUltra => crate::rtultra::status(),
+        Target::BeerRr => crate::beer_rr::status(),
+        Target::TextureBias => larp_gpu::sampler::status(),
         Target::FramePacer => larp_gpu::frame_pacer::status_line(),
         Target::FsrMfgLean | Target::FsrMfgDecisive => larp_gpu::fsrfg_mfg::status_line(),
         Target::ColorFilter => larp_gpu::planes::color_filter_status(),
@@ -891,6 +942,7 @@ pub fn screen_effect_kept(effect: ScreenEffect) -> bool {
 /// The title's settings manager is hooked: its apply always, its update's
 /// condition if `live` (else every change waits for the next start).
 pub fn hooked(manager: &'static SettingsManager, live: bool) {
+    LIVE.store(live, Ordering::Relaxed);
     if let Some(s) = state().as_mut() {
         s.manager = Some(manager);
         s.live = live;
@@ -1042,6 +1094,9 @@ unsafe fn get(block: *const u8, target: Target) -> Option<f64> {
             | Target::RadianceCache
             | Target::RtShadowAccuracy
             | Target::SunShadowFix
+            | Target::RtUltra
+            | Target::BeerRr
+            | Target::TextureBias
             | Target::FramePacer
             | Target::FsrMfgLean
             | Target::FsrMfgDecisive
@@ -1116,6 +1171,9 @@ unsafe fn put(block: *mut u8, target: Target, v: f64) {
             | Target::RadianceCache
             | Target::RtShadowAccuracy
             | Target::SunShadowFix
+            | Target::RtUltra
+            | Target::BeerRr
+            | Target::TextureBias
             | Target::FramePacer
             | Target::FsrMfgLean
             | Target::FsrMfgDecisive
@@ -1433,17 +1491,31 @@ fn listed_within(w: u32, h: u32) -> (u32, u32) {
         .unwrap_or((1280, 720))
 }
 
+/// Keeps the title's 4K UI overlay plane separate from the 3D scene buffer
+/// (`uiOverlay = 1`, `3840x2160`) so FSR/DLSS Frame Generation interpolates
+/// the HUD-less 3D scene and composites radar, money, and HUD crisp on top
+/// with zero frame-gen warping/artifacting. Default ON; set
+/// `LARP_SEPARATE_UI=0|off|false|no` to revert to the stock single-plane 4K
+/// layout.
+pub fn separate_ui_at_4k() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = !std::env::var("LARP_SEPARATE_UI").is_ok_and(|v| {
+            let v = v.trim();
+            v == "0" || v.eq_ignore_ascii_case("off") || v.eq_ignore_ascii_case("false") || v.eq_ignore_ascii_case("no")
+        });
+        tracing::info!(on, "ui layout: separate 4K UI plane (LARP_SEPARATE_UI)");
+        on
+    })
+}
+
 /// Retail b99f876b: the UI plane (the video settings' `uiOverlay` +0x638 and
 /// `uiResolution` +0x63C, +0x640). With it on, the title makes a second set
 /// of back buffers at that size, draws its interface into it and hands both
 /// planes over (`larp_gpu` planes stretches each over the window). With an
-/// output other than 4K it is on at 4K, as the back-buffer budget sized for
-/// that output expects (`apps/larp` hooks' `backbuffer_budget`), also for a
-/// size the title does not list (16:10): `larp-ultrawide` reads this layer's
-/// detour of the settings apply as a fork that forces 3840x2160 here, and
-/// maps its UI from that size; at 4K it is
-/// off, as the stock budget expects (a flag the title saved from a run at
-/// another size would otherwise stay on). The size is the run's, from its
+/// output other than 4K — or at 4K when [`separate_ui_at_4k`] is enabled —
+/// it is on at 4K, matching the back-buffer budget sized for that output
+/// (`apps/larp` hooks' `backbuffer_budget`). The size is the run's, from its
 /// first apply: the title makes its back buffers once.
 ///
 /// # Safety
@@ -1475,7 +1547,7 @@ unsafe fn ui_layout(block: *mut u8, first: bool) {
         }
         match *run {
             (0, _) | (_, 0) => {}
-            (3840, 2160) => write(block, 0x638, Kind::Bool, 0.0),
+            (3840, 2160) if !separate_ui_at_4k() => write(block, 0x638, Kind::Bool, 0.0),
             _ => {
                 write(block, 0x638, Kind::Bool, 1.0);
                 write(block, 0x63C, Kind::U32, 3840.0);
@@ -1516,6 +1588,7 @@ pub unsafe fn updating(manager: usize) {
 /// `manager` must be the title's settings manager, at the entry of its
 /// update's condition.
 pub unsafe fn asking(manager: usize) {
+    crate::rtultra::frame();
     #[cfg(feature = "diagnostics")]
     count::asked();
     if HDR_STEP.load(Ordering::Acquire) != STEP_DONE {

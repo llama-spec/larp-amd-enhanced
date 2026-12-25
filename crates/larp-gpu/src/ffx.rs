@@ -287,7 +287,13 @@ pub fn api() -> Option<&'static Api> {
 /// violation reading 0 in `amd_fidelityfx_framegeneration_dx12.dll`, with
 /// `this` null, while the title's work had removed the device).
 pub fn device_removed() -> bool {
-    crate::descriptor::host::device_removed().is_some()
+    if crate::descriptor::host::device_removed().is_some() {
+        return true;
+    }
+    crate::host::host().is_some_and(|h| {
+        // SAFETY: live D3D12 device; GetDeviceRemovedReason is thread-safe and lock-free.
+        unsafe { h.device.GetDeviceRemovedReason().is_err() }
+    })
 }
 
 /// A [`BackendDx12`] for the host device; `None` before the device is made.

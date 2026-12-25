@@ -265,7 +265,25 @@ pub unsafe fn replace(target: usize, entry: &[u8], hook: usize) -> Result<(), De
 /// may be called there and lives as long as the process; no thread is
 /// executing those bytes (they go in before the title runs).
 pub unsafe fn call_site(target: usize, old: &[u8; 5], hook: usize) -> Result<(), DetourError> {
-    if old[0] != 0xE8 {
+    // SAFETY: forwarded from `call_site`'s safety contract.
+    unsafe { retarget(target, old, 0xE8, hook) }
+}
+
+/// Makes the direct jump at `target` (the five bytes `old`: `E9` and a 32-bit
+/// displacement) jump to `hook` in place of the target it named. On an error
+/// the code is as it was.
+///
+/// # Safety
+/// `target` is a direct jump in mapped code whose bytes are `old`; `hook`
+/// may be jumped to there and lives as long as the process; no thread is
+/// executing those bytes (they go in before the title runs).
+pub unsafe fn jmp_site(target: usize, old: &[u8; 5], hook: usize) -> Result<(), DetourError> {
+    // SAFETY: forwarded from `jmp_site`'s safety contract.
+    unsafe { retarget(target, old, 0xE9, hook) }
+}
+
+unsafe fn retarget(target: usize, old: &[u8; 5], opcode: u8, hook: usize) -> Result<(), DetourError> {
+    if old[0] != opcode {
         return Err(DetourError::OtherCode(target));
     }
     // SAFETY: mapped code, by contract.
@@ -273,7 +291,7 @@ pub unsafe fn call_site(target: usize, old: &[u8; 5], hook: usize) -> Result<(),
         return Err(DetourError::OtherCode(target));
     }
     let to = reach(target, hook)?;
-    let mut new = [0xE8u8; 5];
+    let mut new = [opcode; 5];
     new[1..].copy_from_slice(&to.to_le_bytes());
     // SAFETY: as this function's contract.
     unsafe { patch(target, old, &new) }

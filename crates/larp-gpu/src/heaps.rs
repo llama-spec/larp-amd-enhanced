@@ -120,7 +120,7 @@ const CARD_KINDS: [Kind; 3] = [Kind::Card, Kind::CardTilesFixed, Kind::CardGeome
 /// heap that still fits [`MOST`] to let a heap empty sooner.
 /// (LarpCity PR #5691.)
 const SMALL_CARD_HEAP: u64 = 32 << 20;
-const SMALL_CARD: u64 = 10 << 30;
+const SMALL_CARD: u64 = 17 << 30;
 
 /// The heap size for a card of `dedicated` bytes of its own memory (0:
 /// unknown).
@@ -714,7 +714,7 @@ fn release(kind: Kind, released: Option<Heap>) {
 fn card_spare_idle_ms(f: crate::cardmem::Figures, _tight: bool) -> Option<u64> {
     if f.over_budget() {
         Some(OVER_BUDGET_IDLE_MS)
-    } else if f.budget != 0 && f.used >= f.target() {
+    } else if f.budget != 0 && (f.used >= f.target() || u128::from(f.used) * 100 >= u128::from(f.budget) * 82) {
         Some(SPARE_IDLE_MS)
     } else {
         None
@@ -751,13 +751,44 @@ pub(crate) fn trim_idle_card_spare() {
         }
         (kind, spares)
     });
-    // This sweep only runs at or above target. Reclaim before returning,
-    // even if the next memory sample would allow deferral again.
+    // This sweep only runs at or above target. Hand emptied heaps to the
+    // background reaper (or drop off-lock when pressure bypasses deferral).
+    let mut batch = Vec::new();
     for (kind, spares) in released {
         for spare in spares {
-            release(kind, Some(spare));
+            batch.push((kind, spare));
         }
     }
+    if !batch.is_empty() {
+        retire_heaps(batch);
+    }
+}
+
+/// Immediately releases fully empty card-local heaps beyond `keep` spares per kind
+/// (zero hold delay) so WDDM VRAM measurably drops during proactive trims.
+pub(crate) fn drain_empty_card_heaps(keep: usize) -> u64 {
+    let mut batch = Vec::new();
+    let mut bytes = 0u64;
+    for kind in CARD_KINDS {
+        let mut pool = pool(kind);
+        let mut kept = 0usize;
+        for slot in &mut pool.heaps {
+            if slot.as_ref().is_some_and(Heap::empty) {
+                if kept < keep {
+                    kept += 1;
+                    continue;
+                }
+                if let Some(heap) = slot.take() {
+                    bytes = bytes.saturating_add(heap.size);
+                    batch.push((kind, heap));
+                }
+            }
+        }
+    }
+    if !batch.is_empty() {
+        retire_heaps(batch);
+    }
+    bytes
 }
 
 #[cfg(test)]
@@ -940,7 +971,9 @@ mod tests {
         use crate::cardmem::Figures;
         for (budget, tight) in [(7_u64 << 30, true), (16 << 30, false)] {
             let f = Figures { budget, system: budget, used: 0 };
-            assert_eq!(card_spare_idle_ms(Figures { used: f.target() - 1, ..f }, tight), None);
+            let below_82 = (budget * 80) / 100;
+            assert_eq!(card_spare_idle_ms(Figures { used: below_82, ..f }, tight), None);
+            assert_eq!(card_spare_idle_ms(Figures { used: (budget * 82).div_ceil(100), ..f }, tight), Some(SPARE_IDLE_MS));
             assert_eq!(card_spare_idle_ms(Figures { used: f.target(), ..f }, tight), Some(SPARE_IDLE_MS));
             assert_eq!(card_spare_idle_ms(Figures { used: budget, ..f }, tight), Some(SPARE_IDLE_MS));
             assert_eq!(card_spare_idle_ms(Figures { used: budget + 1, ..f }, tight), Some(OVER_BUDGET_IDLE_MS));
@@ -1028,7 +1061,7 @@ mod tests {
 
     #[test]
     fn buffer_heap_override_preserves_placement_and_other_pools() {
-        for (dedicated, system) in [(0, HEAP), (8 << 30, 64 << 20), (12 << 30, HEAP)] {
+        for (dedicated, system) in [(0, HEAP), (8 << 30, 64 << 20), (24 << 30, HEAP)] {
             let automatic = heap_size_for(dedicated);
             for (raw, mb) in [(" 32 ", 32), ("64", 64), ("128", 128)] {
                 let card = card_heap_override(raw);

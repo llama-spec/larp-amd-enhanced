@@ -237,7 +237,7 @@ function frameGeneratorNotes(key: string): { info: string[]; warn: string[] } {
   const gen = settingValue('frame_generator')
   const nonDlss = gen === 'fsr' || gen === 'xess' || (!isNvidiaGpu() && gen === 'default')
   if (gen === 'fsr' || (!isNvidiaGpu() && gen === 'default')) {
-    info.push(t('FSR Frame Generation supports 2× only.'))
+    info.push(t('FSR Frame Generation supports 2×–5× via async pass190 MFG on FSR 4.'))
   } else if (gen === 'xess' && !isIntelGpu()) {
     info.push(t('Intel XeSS Frame Generation runs at 2× on NVIDIA/AMD GPUs (3×/4× require Intel Arc).'))
   } else {

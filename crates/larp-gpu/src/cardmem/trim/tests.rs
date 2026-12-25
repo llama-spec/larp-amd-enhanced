@@ -478,14 +478,16 @@ fn made_again_and_env_switch_work() {
 }
 
 #[test]
-fn large_budget_cards_stay_calm_with_zero_evictions_at_85_percent() {
+fn large_budget_cards_stay_calm_below_82_percent_and_trim_above() {
     let budget = 14 * GIB;
-    let load_85 = Load { used: 85 * budget / 100, kept: 512 * MIB, budget };
-    let tier = rules::tier(&load_85, Tier::Calm);
-    assert_eq!(tier, Tier::Calm, "14 GiB budget at 85% must stay Calm");
-    assert_eq!(rules::goal(&load_85, tier), 0, "Calm below target must have zero goal");
+    let load_78 = Load { used: 78 * budget / 100, kept: 512 * MIB, budget };
+    let tier = rules::tier(&load_78, Tier::Calm);
+    assert_eq!(tier, Tier::Calm, "14 GiB budget at 78% must stay Calm");
+    assert_eq!(rules::goal(&load_78, tier), 0, "Calm below target must have zero goal");
 
-    let load_92 = Load { used: 92 * budget / 100, kept: 512 * MIB, budget };
-    assert_eq!(rules::tier(&load_92, Tier::Calm), Tier::Steady);
+    let load_85 = Load { used: 85 * budget / 100, kept: 512 * MIB, budget };
+    assert_eq!(rules::tier(&load_85, Tier::Calm), Tier::Steady);
+    let load_90 = Load { used: 90 * budget / 100, kept: 512 * MIB, budget };
+    assert_eq!(rules::tier(&load_90, Tier::Calm), Tier::Warm);
 }
 

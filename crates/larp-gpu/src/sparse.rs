@@ -78,8 +78,8 @@ const TILE: u64 = D3D12_TILED_RESOURCE_TILE_SIZE_IN_BYTES as u64;
 const NORMAL_IDLE_US: u64 = 2_000_000;
 const PRESSURE_IDLE_US: u64 = 500_000;
 
-fn idle_timeout_for(level: u32, over_budget: impl FnOnce() -> bool) -> u64 {
-    if level >= 3 || over_budget() { PRESSURE_IDLE_US } else { NORMAL_IDLE_US }
+fn idle_timeout_for(level: u32, under_pressure: impl FnOnce() -> bool) -> u64 {
+    if level >= 1 || under_pressure() { PRESSURE_IDLE_US } else { NORMAL_IDLE_US }
 }
 
 fn idle_timeout_us() -> u64 {
@@ -94,11 +94,14 @@ fn idle_timeout_us() -> u64 {
         if CALM.get().is_some_and(|(last, until)| frame == last && now < until) {
             return false;
         }
-        let over = crate::cardmem::figures().is_some_and(|f| f.over_budget());
-        if !over {
+        let tight = crate::cardmem::figures().is_some_and(|f| {
+            f.over_budget()
+                || (f.budget != 0 && u128::from(f.used) * 100 >= u128::from(f.budget) * 82)
+        });
+        if !tight {
             CALM.set(Some((frame, now + 50_000)));
         }
-        over
+        tight
     })
 }
 
@@ -752,8 +755,8 @@ mod tests {
     #[test]
     fn sparse_idle_timeout_shortens_under_over_budget_pressure() {
         assert_eq!(idle_timeout_for(0, || false), 2_000_000);
-        assert_eq!(idle_timeout_for(2, || false), 2_000_000);
         assert_eq!(idle_timeout_for(0, || true), 500_000);
+        assert_eq!(idle_timeout_for(1, || unreachable!()), 500_000);
         assert_eq!(idle_timeout_for(3, || unreachable!()), 500_000);
         assert_eq!(idle_timeout_for(4, || unreachable!()), 500_000);
     }
@@ -763,7 +766,7 @@ mod tests {
         let at = 100;
         assert_eq!(idle_cutoff(at + 499_999, at, || unreachable!()), None);
         assert_eq!(idle_cutoff(at + 2_000_000, u64::MAX, || unreachable!()), None);
-        let cutoff = |age, over| idle_cutoff(at + age, at, || idle_timeout_for(2, || over));
+        let cutoff = |age, over| idle_cutoff(at + age, at, || idle_timeout_for(0, || over));
         assert_eq!(cutoff(500_000, false), None);
         assert_eq!(cutoff(500_000, true), Some(at));
         assert_eq!(cutoff(1_999_999, false), None);

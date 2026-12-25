@@ -50,6 +50,7 @@ const TITLE_CASE: Values = {
   '2x': '2×',
   '3x': '3×',
   '4x': '4×',
+  '5x': '5×',
   low: 'Low',
   medium: 'Medium',
   high: 'High',
@@ -140,14 +141,20 @@ function selectedRuntimes() {
 
 function frameGenerationOptions(): SegmentedOption[] {
   const gen = settingValue('frame_generator')
+  const isFsr = gen === 'fsr' || (!isNvidiaGpu() && gen === 'default')
+  if (isFsr) return segmentedTitleControls.frame_generation
   const xessNonIntel = gen === 'xess' && !isIntelGpu()
-  const fsrOnly2x = gen === 'fsr' || (!isNvidiaGpu() && gen === 'default')
-  if (!xessNonIntel && !fsrOnly2x) return segmentedTitleControls.frame_generation
-  const reason = fsrOnly2x
-    ? 'FSR Frame Generation supports 2× only.'
-    : 'Intel XeSS Frame Generation runs at 2× on NVIDIA/AMD GPUs (3×/4× require Intel Arc).'
+  if (xessNonIntel) {
+    const reason = 'Intel XeSS Frame Generation runs at 2× on NVIDIA/AMD GPUs (3×/4× require Intel Arc; 5× requires FSR).'
+    return segmentedTitleControls.frame_generation.map(opt =>
+      opt.value === '3x' || opt.value === '4x' || opt.value === '5x' ? { ...opt, disabled: true, title: reason } : opt,
+    )
+  }
+  const reason = gen === 'xess'
+    ? 'Intel XeSS Frame Generation supports up to 4× (5× requires FSR).'
+    : 'DLSS Frame Generation supports up to 4× (5× requires FSR).'
   return segmentedTitleControls.frame_generation.map(opt =>
-    opt.value === '3x' || opt.value === '4x' ? { ...opt, disabled: true, title: reason } : opt,
+    opt.value === '5x' ? { ...opt, disabled: true, title: reason } : opt,
   )
 }
 
@@ -249,8 +256,27 @@ export function runtimeInstallStatus(id: string, label: string): string | undefi
   return state.runtimeAuto?.manages(id) ? '' : undefined
 }
 
-function runtimeNote(id: 'dlss' | 'xess'): string {
+function fsrRuntimeNote(): string {
+  const up = settingValue('upscaler')
+  const fg = settingValue('frame_generation')
+  const gen = settingValue('frame_generator')
+  const usesFsr = up === 'fsr'
+    || (!isNvidiaGpu() && up === 'default')
+    || (!['default', 'off'].includes(fg) && (gen === 'fsr' || (!isNvidiaGpu() && gen === 'default')))
+  if (!usesFsr) return ''
+  const pkg = state.packages.find(p => p.id === 'fsr')
+  if (!pkg || pkg.status === 'Verified') return ''
+  const status = runtimeInstallStatus('fsr', 'AMD FidelityFX FSR')
+  if (status !== undefined) return status && `<div class="quick-runtime" role="note">${status}</div>`
+  return `<div class="quick-runtime" role="note">
+    <span>${tx('Download AMD FidelityFX 2.4.0 (FSR 4 + 2×–5× Frame Gen + Ray Regen) into your LARP folder to enable FSR.')}</span>
+    <button class="btn sm primary" type="button" data-runtime="fsr" data-unavailable="${!state.config.paths.larpExe}">${icons.download}${tx('Download FSR')}</button>
+  </div>`
+}
+
+function runtimeNote(id: 'dlss' | 'fsr' | 'xess'): string {
   if (!state.runtimesChecked) return ''
+  if (id === 'fsr') return fsrRuntimeNote()
   if (id === 'xess') {
     if (!state.packages.some(pkg => pkg.id === 'xess' && pkg.status === 'Missing')) return ''
     const status = runtimeInstallStatus(id, 'Intel XeSS')
@@ -260,16 +286,17 @@ function runtimeNote(id: 'dlss' | 'xess'): string {
       <button class="btn sm" type="button" data-runtime="xess" data-unavailable="${!state.config.paths.larpExe}">${tx('Install XeSS')}</button>
     </div>`
   }
-  if (state.hardwarePending) return ''
+  const fsrHtml = fsrRuntimeNote()
+  if (state.hardwarePending) return fsrHtml
   const { missingIds } = dlssFgStackState()
-  if (!missingIds.length) return ''
+  if (!missingIds.length) return fsrHtml
   const names: Record<string, string> = { streamline: 'Streamline', mfg: 'MFG Unlocker', 'dlss-int8': 'DLSS INT8' }
   const pending = missingIds.map(id => ({ id, status: runtimeInstallStatus(id, names[id]) }))
   const progress = pending.find(item => item.id === state.runtimeProgress?.id) ?? pending.find(item => item.status)
-  if (progress) return `<div class="quick-runtime" role="note">${progress.status}</div>`
+  if (progress) return fsrHtml + `<div class="quick-runtime" role="note">${progress.status}</div>`
   const manual = pending.filter(item => item.status === undefined)
-  if (!manual.length) return ''
-  return `<div class="quick-runtime" role="note">
+  if (!manual.length) return fsrHtml
+  return fsrHtml + `<div class="quick-runtime" role="note">
     <span>${tx('Install {0} to use this option.', manual.map(item => names[item.id]).join(' + '))}</span>
     <button class="btn sm" type="button" data-action="install-dlss-fg">${tx('Install')}</button>
   </div>`

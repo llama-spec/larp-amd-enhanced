@@ -138,8 +138,8 @@ function measure(hw: Hardware | undefined, launch: LaunchOptions, values: Values
   }
   // An imported DLSS preference falls back to FSR without changing the saved signature.
   const fallback = !nvidia && s.frameGenerator === 'dlss'
-  const multiplier = fallback && ['3x', '4x'].includes(s.frameGeneration) ? '2x' : s.frameGeneration
-  const fg = enabled ? m.fg[['2x', '3x', '4x'].indexOf(multiplier)] : 0
+  const multiplier = fallback && ['3x', '4x', '5x'].includes(s.frameGeneration) ? '2x' : s.frameGeneration
+  const fg = enabled ? m.fg[['2x', '3x', '4x', '5x'].indexOf(multiplier)] : 0
   const alternate = fallback || ['fsr', 'xess'].includes(s.frameGenerator)
   if (fg) add('frame_generation', 'Frame generation', fg + (alternate ? m.alternate_generator : 0) + extra, 'feature')
   if (nvidia && enabled && s.frameWarp === 'on' && (!fg || !alternate)) {

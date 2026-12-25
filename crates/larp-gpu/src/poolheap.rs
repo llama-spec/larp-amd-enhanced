@@ -960,43 +960,31 @@ fn try_layout(
         placed.push((0, top * PAGE as u64, usize::MAX));
         (offsets, vec![placed])
     } else if limit_overlap {
-        // Largest first, each at the lowest offset (0, or the end of one
-        // placed) where everything placed that it would overlap shares a page
-        // with it, by no more than the common-byte limit above.
-        let allow = |i: usize, j: usize| -> u64 {
-            let (a, b) = (&ones[i], &ones[j]);
-            let common = common[i][j];
-            if incompatible_float_alias((&a.desc, a.bytes), (&b.desc, b.bytes), common) {
-                return 0;
+        let mut allowed = vec![vec![0u64; ones.len()]; ones.len()];
+        for i in 0..ones.len() {
+            for j in 0..ones.len() {
+                if shares[i][j] {
+                    let (a, b) = (&ones[i], &ones[j]);
+                    let c = common[i][j];
+                    if !incompatible_float_alias((&a.desc, a.bytes), (&b.desc, b.bytes), c) {
+                        allowed[i][j] = allowed_overlap(c, a.bytes, a.size, b.bytes, b.size);
+                    }
+                }
             }
-            allowed_overlap(common, a.bytes, a.size, b.bytes, b.size)
-        };
-        let mut order: Vec<usize> = (0..ones.len()).collect();
-        order.sort_by_key(|&i| (std::cmp::Reverse(ones[i].size), ones[i].address));
-        let mut placed: Vec<Vec<(u64, u64, usize)>> = vec![Vec::new(); heaps_n];
-        let mut ends: Vec<Vec<u64>> = vec![vec![0]; heaps_n];
-        let mut offsets = vec![0u64; ones.len()];
-        for &i in &order {
-            let one = &ones[i];
-            let there = &mut placed[one.heap];
-            let at = ends[one.heap]
-                .iter()
-                .map(|&end| end.next_multiple_of(one.alignment))
-                .find(|&at| {
-                    there.iter().all(|&(from, to, j)| {
-                        to <= at
-                            || from >= at + one.size
-                            || (shares[i][j] && to.min(at + one.size) - from.max(at) <= allow(i, j))
-                    })
-                })
-                .unwrap_or(0);
-            offsets[i] = at;
-            there.push((at, at + one.size, i));
-            let end = at + one.size;
-            let ends = &mut ends[one.heap];
-            if let Err(spot) = ends.binary_search(&end) {
-                ends.insert(spot, end);
-            }
+        }
+        let items: Vec<(u64, u64, usize, usize)> = ones
+            .iter()
+            .map(|o| (o.size, o.alignment, o.heap, o.address))
+            .collect();
+        let (offsets, placed, baseline_bytes, packed_bytes) =
+            pack_alias_heaps(&items, &shares, Some(&allowed), heaps_n);
+        if packed_bytes < baseline_bytes {
+            tracing::info!(
+                baseline_mb = baseline_bytes >> 20,
+                packed_mb = packed_bytes >> 20,
+                saved_mb = (baseline_bytes - packed_bytes) >> 20,
+                "alias pool: multi-order overlap packer reduced VRAM footprint"
+            );
         }
         (offsets, placed)
     } else {
@@ -1312,6 +1300,190 @@ pub(crate) fn report() {
 }
 
 /// Even an explicit opt-in needs a mixed heap and Tier 2 tiled resources.
+/// Evaluates one deterministic placement `(order, max_overlap_fit)` for
+/// `items = [(size, alignment, heap, tie_key)]` under the strict overlap rule
+/// (`i` and `j` may overlap iff `shares[i][j]` and the overlap does not exceed
+/// `max_overlap[i][j]` when bounded), returning `(offsets, placed, total_heap_bytes)`.
+fn pack_one_order(
+    items: &[(u64, u64, usize, usize)],
+    shares: &[Vec<bool>],
+    max_overlap: Option<&[Vec<u64>]>,
+    heaps_n: usize,
+    order: &[usize],
+    max_overlap_fit: bool,
+) -> (Vec<u64>, Vec<Vec<(u64, u64, usize)>>, u64) {
+    let mut placed: Vec<Vec<(u64, u64, usize)>> = vec![Vec::new(); heaps_n];
+    let mut ends: Vec<Vec<u64>> = vec![vec![0]; heaps_n];
+    let mut heap_top: Vec<u64> = vec![0; heaps_n];
+    let mut offsets = vec![0u64; items.len()];
+    for &i in order {
+        let (size, alignment, heap, _) = items[i];
+        let there = &mut placed[heap];
+        let cur_top = heap_top[heap];
+        let at = if !max_overlap_fit {
+            ends[heap]
+                .iter()
+                .map(|&end| end.next_multiple_of(alignment))
+                .find(|&at| {
+                    there.iter().all(|&(from, to, j)| {
+                        if to <= at || from >= at + size {
+                            return true;
+                        }
+                        if !shares[i][j] {
+                            return false;
+                        }
+                        match max_overlap {
+                            Some(lim) => to.min(at + size) - from.max(at) <= lim[i][j],
+                            None => true,
+                        }
+                    })
+                })
+                .unwrap_or(0)
+        } else {
+            let mut best: Option<(u64, u64, u64)> = None;
+            let mut last_at = u64::MAX;
+            for &end in &ends[heap] {
+                let at = end.next_multiple_of(alignment);
+                if at == last_at {
+                    continue;
+                }
+                last_at = at;
+                let end_at = at + size;
+                let mut valid = true;
+                let mut overlap = 0u64;
+                for &(from, to, j) in there.iter() {
+                    if to <= at || from >= end_at {
+                        continue;
+                    }
+                    if !shares[i][j] {
+                        valid = false;
+                        break;
+                    }
+                    let ov = to.min(end_at) - from.max(at);
+                    if let Some(lim) = max_overlap
+                        && ov > lim[i][j]
+                    {
+                        valid = false;
+                        break;
+                    }
+                    overlap += ov;
+                }
+                if !valid {
+                    continue;
+                }
+                let new_top = cur_top.max(end_at);
+                let better = match best {
+                    None => true,
+                    Some((b_top, b_ov, b_at)) => {
+                        new_top < b_top
+                            || (new_top == b_top && (overlap > b_ov || (overlap == b_ov && at < b_at)))
+                    }
+                };
+                if better {
+                    best = Some((new_top, overlap, at));
+                }
+            }
+            best.map_or(0, |(_, _, at)| at)
+        };
+        offsets[i] = at;
+        let end = at + size;
+        there.push((at, end, i));
+        heap_top[heap] = heap_top[heap].max(end);
+        let ends = &mut ends[heap];
+        if let Err(spot) = ends.binary_search(&end) {
+            ends.insert(spot, end);
+        }
+    }
+    let total_bytes: u64 = placed
+        .iter()
+        .map(|there| {
+            let top = there
+                .iter()
+                .map(|p| p.1)
+                .max()
+                .unwrap_or(0)
+                .max(PAGE as u64)
+                .next_multiple_of(PAGE as u64);
+            let align = there
+                .iter()
+                .map(|p| items[p.2].1)
+                .max()
+                .unwrap_or(PAGE as u64);
+            top.next_multiple_of(align)
+        })
+        .sum();
+    (offsets, placed, total_bytes)
+}
+
+/// Packs alias-pool members across several fast deterministic orderings and
+/// overlap-fit heuristics, returning `(offsets, placed, baseline_bytes, packed_bytes)`.
+fn pack_alias_heaps(
+    items: &[(u64, u64, usize, usize)],
+    shares: &[Vec<bool>],
+    max_overlap: Option<&[Vec<u64>]>,
+    heaps_n: usize,
+) -> (Vec<u64>, Vec<Vec<(u64, u64, usize)>>, u64, u64) {
+    let n = items.len();
+    let mut size_order: Vec<usize> = (0..n).collect();
+    size_order.sort_by_key(|&i| (std::cmp::Reverse(items[i].0), items[i].3));
+
+    let baseline = pack_one_order(items, shares, max_overlap, heaps_n, &size_order, false);
+    let baseline_bytes = baseline.2;
+    if n <= 2 {
+        return (baseline.0, baseline.1, baseline_bytes, baseline_bytes);
+    }
+
+    let mut conflict_weight = vec![0u64; n];
+    let mut conflict_degree = vec![0u64; n];
+    let mut sharing_degree = vec![0usize; n];
+    for i in 0..n {
+        let mut cw = 0u64;
+        let mut cd = 0u64;
+        let mut sd = 0usize;
+        for j in 0..n {
+            if i == j || items[i].2 != items[j].2 {
+                continue;
+            }
+            let can_overlap = shares[i][j] && max_overlap.is_none_or(|lim| lim[i][j] > 0);
+            if can_overlap {
+                sd += 1;
+            } else {
+                cw = cw.saturating_add(items[j].0);
+                cd += 1;
+            }
+        }
+        conflict_weight[i] = cw;
+        conflict_degree[i] = cd;
+        sharing_degree[i] = sd;
+    }
+
+    let mut cw_order: Vec<usize> = (0..n).collect();
+    cw_order.sort_by_key(|&i| (std::cmp::Reverse(conflict_weight[i]), std::cmp::Reverse(items[i].0), items[i].3));
+
+    let mut pinned_order: Vec<usize> = (0..n).collect();
+    pinned_order.sort_by_key(|&i| (sharing_degree[i], std::cmp::Reverse(items[i].0), items[i].3));
+
+    let mut prod_order: Vec<usize> = (0..n).collect();
+    prod_order.sort_by_key(|&i| (std::cmp::Reverse(items[i].0.saturating_mul(conflict_degree[i] + 1)), items[i].3));
+
+    let mut best = baseline;
+    for (order, max_ov) in [
+        (&size_order, true),
+        (&cw_order, false),
+        (&cw_order, true),
+        (&pinned_order, false),
+        (&pinned_order, true),
+        (&prod_order, true),
+    ] {
+        let cand = pack_one_order(items, shares, max_overlap, heaps_n, order, max_ov);
+        if cand.2 < best.2 {
+            best = cand;
+        }
+    }
+    let packed_bytes = best.2;
+    (best.0, best.1, baseline_bytes, packed_bytes)
+}
+
 fn alias_tiled(allowed: bool, one_heap: bool, tier: i32) -> bool {
     allowed && one_heap && tier >= D3D12_TILED_RESOURCES_TIER_2.0
 }

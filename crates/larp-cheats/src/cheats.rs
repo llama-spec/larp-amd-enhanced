@@ -334,6 +334,14 @@ struct Runtime {
     cash_remaining: i64,
     cash_next_ms: u64,
 
+    // Batched player weapon-item grant via verified 0x14192DA80 + 0x14192D2A0 -> 0x142EE4C60
+    weapon_queue: VecDeque<crate::native::WeaponItemEntry>,
+    weapon_next_ms: u64,
+    weapon_equipped_wheel: u32,
+    weapon_added_inv: u32,
+    weapon_rejected: u32,
+    weapon_warned: bool,
+
     // Safe waypoint teleport state machine
     tp: Option<TeleportJob>,
     tp_undo: Option<(Vec3, f32)>,
@@ -408,9 +416,10 @@ pub fn tick(now: u64) {
         run_action(n, &mut rt, ped, veh, now, action);
     }
 
-    // 2. Multi-frame async jobs (safe teleport + batched cash).
+    // 2. Multi-frame async jobs (safe teleport + batched cash + batched weapons).
     tick_teleport(n, &mut rt, ped, veh, now);
     tick_cash(n, &mut rt, now);
+    tick_weapons(n, &mut rt, ped, now);
 
     // 3. Continuous player, combat, vehicle, and world cheats.
     tick_player_cheats(n, &mut rt, ped, now);
@@ -447,15 +456,59 @@ fn run_action(n: &Natives, rt: &mut Runtime, ped: ScrGuid, veh: Option<ScrGuid>,
             set_status("Healed + Max Armour & Vitals");
         }
         Action::GiveAllWeapons => {
-            // Apply main loadout collections & fill all 17 ammo reserves.
-            for &col in &[0xAFEF_2A99u32, 0x0665_32DDu32, 0xE4DF_46D5u32] {
-                let _ = invoke!(n, id::GIVE_WEAPON_COLLECTION, ped, col, 0x0665_32DDu32);
+            let discovered = n.discover_weapon_items();
+            if discovered.is_empty() {
+                tracing::warn!(
+                    weapon_verified = n.weapon_verified,
+                    "cheats: no live weapon items found in CWeaponItemInfo/CWeaponInfo catalog"
+                );
+                for &ammo in AMMO_TYPES {
+                    let _ = invoke!(n, id::SET_PED_AMMO_BY_TYPE, ped, ammo, 9999i32, 0u32);
+                }
+                let _ = invoke!(n, id::REFILL_AMMO_IN_CURRENT_PED_WEAPON, ped);
+                set_status("Weapon catalog unavailable; refilled 9999 ammo");
+            } else {
+                let mut counts = [0u32; 5];
+                for item in &discovered {
+                    let b = match item.slot_class {
+                        1 => 0,
+                        2 => 1,
+                        3 => 2,
+                        0 => 3,
+                        _ => 4,
+                    };
+                    counts[b] += 1;
+                }
+                let preview: Vec<String> = discovered
+                    .iter()
+                    .take(10)
+                    .map(|e| format!("{:#010x}/{:#010x}(s{})", e.item_hash, e.weapon_hash, e.slot_class))
+                    .collect();
+                tracing::info!(
+                    total = discovered.len(),
+                    sidearms = counts[0],
+                    longarms = counts[1],
+                    heavy = counts[2],
+                    melee = counts[3],
+                    other = counts[4],
+                    top = %preview.join(", "),
+                    "cheats: discovered live player weapon catalog items"
+                );
+                rt.weapon_queue.clear();
+                rt.weapon_equipped_wheel = 0;
+                rt.weapon_added_inv = 0;
+                rt.weapon_rejected = 0;
+                rt.weapon_warned = false;
+                rt.weapon_next_ms = 0;
+                for &entry in discovered.iter().take(64) {
+                    rt.weapon_queue.push_back(entry);
+                }
+                set_status(format!(
+                    "Granting {} weapons ({} in catalog)...",
+                    rt.weapon_queue.len(),
+                    discovered.len()
+                ));
             }
-            for &ammo in AMMO_TYPES {
-                let _ = invoke!(n, id::SET_PED_AMMO_BY_TYPE, ped, ammo, 9999i32, 0u32);
-            }
-            let _ = invoke!(n, id::REFILL_AMMO_IN_CURRENT_PED_WEAPON, ped);
-            set_status("Granted weapon loadout + 9999 ammo");
         }
         Action::RefillAllAmmo => {
             for &ammo in AMMO_TYPES {
@@ -748,6 +801,76 @@ fn tick_teleport(n: &Natives, rt: &mut Runtime, ped: ScrGuid, veh: Option<ScrGui
     let _ = invoke!(n, id::SET_COORDS_AND_HEADING, target_ent, job.target, job.heading, false, 0i32, 0.0f32);
     job.moved = true;
     job.placed_ms = now;
+}
+
+fn tick_weapons(n: &Natives, rt: &mut Runtime, ped: ScrGuid, now: u64) {
+    if rt.weapon_queue.is_empty() || now < rt.weapon_next_ms {
+        return;
+    }
+    let Some(item) = rt.weapon_queue.pop_front() else {
+        return;
+    };
+    match n.grant_weapon_item(ped, item) {
+        Ok((tx, mode)) => {
+            if mode == 0 {
+                rt.weapon_equipped_wheel += 1;
+            } else {
+                rt.weapon_added_inv += 1;
+            }
+            if rt.weapon_equipped_wheel + rt.weapon_added_inv <= 8 {
+                tracing::info!(
+                    item = format_args!("{:#010x}", item.item_hash),
+                    weapon = format_args!("{:#010x}", item.weapon_hash),
+                    slot = item.slot_class,
+                    mode,
+                    tx = format_args!("{tx:#010x}"),
+                    "cheats: granted player weapon item"
+                );
+            }
+        }
+        Err(err) => {
+            rt.weapon_rejected += 1;
+            if !rt.weapon_warned {
+                rt.weapon_warned = true;
+                tracing::warn!(
+                    item = format_args!("{:#010x}", item.item_hash),
+                    weapon = format_args!("{:#010x}", item.weapon_hash),
+                    slot = item.slot_class,
+                    err,
+                    "cheats: weapon item grant rejected"
+                );
+            } else {
+                tracing::debug!(
+                    item = format_args!("{:#010x}", item.item_hash),
+                    weapon = format_args!("{:#010x}", item.weapon_hash),
+                    err,
+                    "cheats: weapon item skipped"
+                );
+            }
+        }
+    }
+    rt.weapon_next_ms = now.saturating_add(40);
+    if rt.weapon_queue.is_empty() {
+        for &ammo in AMMO_TYPES {
+            let _ = invoke!(n, id::SET_PED_AMMO_BY_TYPE, ped, ammo, 9999i32, 0u32);
+        }
+        let _ = invoke!(n, id::REFILL_AMMO_IN_CURRENT_PED_WEAPON, ped);
+        let total_ok = rt.weapon_equipped_wheel + rt.weapon_added_inv;
+        tracing::info!(
+            equipped_wheel = rt.weapon_equipped_wheel,
+            added_inventory = rt.weapon_added_inv,
+            rejected = rt.weapon_rejected,
+            "cheats: weapon grant batch finished + 9999 ammo"
+        );
+        if total_ok > 0 {
+            set_status(format!(
+                "Granted {total_ok} weapons ({} wheel, {} inv) + 9999 ammo",
+                rt.weapon_equipped_wheel, rt.weapon_added_inv
+            ));
+        } else {
+            set_status("Weapons rejected by inventory; refilled 9999 ammo");
+        }
+    }
 }
 
 fn tick_player_cheats(n: &Natives, rt: &mut Runtime, ped: ScrGuid, now: u64) {

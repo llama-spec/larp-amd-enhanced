@@ -1010,15 +1010,14 @@ fn kills_go_on_takes(asked: &KillsGoOn, host: bool, default: bool, hash: u64) ->
 /// The host's vendor and family are read at each call (`set_host_amd`, `set_host_rdna2`, when
 /// the host device is made), not kept.
 fn kills_go_on_default() -> bool {
-    kills_go_on_default_for(lower::host_is_amd(), lower::host_is_rdna2())
+    kills_go_on_default_for(lower::host_is_amd(), lower::host_is_rdna2(), host_rx_9000())
 }
 
-/// [`kills_go_on_default`] of a host by its vendor and whether it is an RX 6000 card: on for
-/// AMD cards but those. The AMD build that shipped the form (SousaTrashBin's
-/// v1.2.4-amd-full-3) left it off on RDNA 2, where it is not confirmed; there
-/// `LARP_KILLS_GO_ON=all` asks for it.
-fn kills_go_on_default_for(is_amd: bool, rdna2: bool) -> bool {
-    is_amd && !rdna2
+/// [`kills_go_on_default`] of a host by its vendor and family: off on RDNA 2 (RX 6000) and
+/// RDNA 4 (RX 9000, where `with_kills_going_on` triggered repeated `0x887A0006` device hangs
+/// across multiple `list 18` pixel shaders with no page fault); `LARP_KILLS_GO_ON=all` asks for it.
+fn kills_go_on_default_for(is_amd: bool, rdna2: bool, rx9000: bool) -> bool {
+    is_amd && !rdna2 && !rx9000
 }
 
 /// Whether the PCI device id `device` of an AMD (`0x1002`) adapter is an RDNA 2 card (RX 6000,
@@ -2244,10 +2243,11 @@ mod kills_go_on_tests {
     #[test]
     fn kills_go_on_is_off_on_rdna2_unless_asked_for() {
         let read = |value: Option<&str>| read_kills_go_on(value).0;
-        assert!(kills_go_on_default_for(true, false));
-        assert!(!kills_go_on_default_for(true, true));
-        assert!(!kills_go_on_default_for(false, false) && !kills_go_on_default_for(false, true));
-        let default = kills_go_on_default_for(true, true);
+        assert!(kills_go_on_default_for(true, false, false));
+        assert!(!kills_go_on_default_for(true, true, false));
+        assert!(!kills_go_on_default_for(true, false, true));
+        assert!(!kills_go_on_default_for(false, false, false) && !kills_go_on_default_for(false, true, false));
+        let default = kills_go_on_default_for(true, true, false);
         let key = |value: Option<&str>| kills_go_on_key_of(true, &read(value), true, default);
         for value in [None, Some(""), Some("0"), Some("of")] {
             assert_eq!(key(value), None, "{value:?}");

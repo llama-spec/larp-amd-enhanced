@@ -37,7 +37,7 @@ pub(crate) fn on() -> bool {
         let on = parse_trim_enabled(std::env::var_os("LARP_VRAM_TRIM").as_deref());
         tracing::info!(
             on,
-            "card memory: proactive age-tiered VRAM trim {} (LARP_VRAM_TRIM: <10GiB 70/80/88/100%, >=10GiB 90/94/97/100%)",
+            "card memory: proactive age-tiered VRAM trim {} (LARP_VRAM_TRIM: <10GiB 70/80/88/100%, >=10GiB 82/88/93/100%)",
             if on { "on" } else { "off" }
         );
         on
@@ -190,7 +190,7 @@ pub(crate) fn step(
     let was = state.tier;
     let tier = load.map_or(Tier::Calm, |l| rules::tier(&l, was));
     state.tier = tier;
-    if tier < Tier::Critical {
+    if tier < Tier::Steady {
         state.empty_heap_noop_streak = 0;
         state.empty_heap_next_tick = 0;
     }
@@ -237,10 +237,10 @@ pub(crate) fn step(
             crate::host::retire_many(gone.retired);
         }
     }
-    let escalated = tier > was && tier >= Tier::Critical;
+    let escalated = tier > was && tier >= Tier::Steady;
     let should_release = if freed_bytes > 0 || escalated {
         true
-    } else if tier >= Tier::Critical {
+    } else if tier >= Tier::Steady {
         state.ticks >= state.empty_heap_next_tick
     } else {
         false
@@ -276,6 +276,7 @@ static TOTAL: [[AtomicU64; 4]; 3] = [const { [const { AtomicU64::new(0) }; 4] };
 static BACK_PENDING: AtomicU64 = AtomicU64::new(0);
 /// `[total_passes, immediate_wakes, max_pass_us]`.
 static PASSES: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
+static HEAPS_RECLAIMED_BYTES: AtomicU64 = AtomicU64::new(0);
 
 /// Snapshot of proactive VRAM trimmer counters for diagnostics & tests.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -440,14 +441,25 @@ impl Sources for Live {
     }
 
     fn release_empty_heaps(&mut self, tier: Tier, freed_bytes: u64) -> u64 {
-        let (_, kept_before) = crate::ownedslab::stats();
-        if tier >= Tier::Warm || freed_bytes > 0 {
-            crate::heaps::trim_idle_card_spare();
-            crate::ownedslab::sweep();
+        let mut reclaimed = 0u64;
+        if tier >= Tier::Steady || freed_bytes > 0 {
+            let keep = if tier >= Tier::Warm { 0 } else { 1 };
+            reclaimed = reclaimed.saturating_add(crate::heaps::drain_empty_card_heaps(keep));
+            if tier >= Tier::Warm {
+                reclaimed = reclaimed.saturating_add(crate::ownedslab::drain_empty_now());
+                reclaimed = reclaimed.saturating_add(crate::host::trim_pressure_pools(tier >= Tier::Critical));
+            } else {
+                let (_, kept_before) = crate::ownedslab::stats();
+                crate::ownedslab::sweep();
+                let (_, kept_after) = crate::ownedslab::stats();
+                reclaimed = reclaimed.saturating_add(kept_before.saturating_sub(kept_after));
+            }
             crate::rt::trim_live_tables();
         }
-        let (_, kept_after) = crate::ownedslab::stats();
-        kept_before.saturating_sub(kept_after)
+        if reclaimed > 0 {
+            HEAPS_RECLAIMED_BYTES.fetch_add(reclaimed, Ordering::Relaxed);
+        }
+        reclaimed
     }
 }
 
@@ -551,9 +563,10 @@ fn log_periodic(tier: Tier, was: Tier, load: Option<Load>, stretch: u64, said: &
         kept: 0,
         budget: 0,
     });
+    let heaps_reclaimed_mb = mb(HEAPS_RECLAIMED_BYTES.load(Ordering::Relaxed));
     tracing::info!(
         "vram trim: tier {}{}; use {}% ({} / {} MB); idle {} s / {} f (stretch x{}); \
-         evicted: {}; remade {} ({} soon) [total {} / {} soon]",
+         evicted: {}; pools reclaimed {} MB; remade {} ({} soon) [total {} / {} soon]",
         tier.name(),
         if tier != was {
             format!(" (was {})", was.name())
@@ -567,6 +580,7 @@ fn log_periodic(tier: Tier, was: Tier, load: Option<Load>, stretch: u64, said: &
         pass.idle_frames.saturating_mul(eff_stretch),
         stretch,
         since.join(", "),
+        heaps_reclaimed_mb,
         made[0].saturating_sub(said.made[0]),
         made[1].saturating_sub(said.made[1]),
         made[0],
